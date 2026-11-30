@@ -304,6 +304,17 @@ function syncPowerSaveBlocker(): void {
   }
 }
 
+function setTransferActive(transferId: string, active: boolean): void {
+  if (active === activeTransferIds.has(transferId)) return;
+  if (active) {
+    activeTransferIds.add(transferId);
+  } else {
+    activeTransferIds.delete(transferId);
+  }
+  syncPowerSaveBlocker();
+  refreshTrayMenu();
+}
+
 function notifyDesktop(title: string, body: string, onClickOpen = false): void {
   try {
     if (!Notification.isSupported()) return;
@@ -359,6 +370,7 @@ async function initNativeEngine(): Promise<void> {
     });
 
     created.onEvent((eventJson: string) => {
+      if (client !== created) return;
       try {
         const parsed = JSON.parse(eventJson) as {
           type?: string;
@@ -370,9 +382,7 @@ async function initNativeEngine(): Promise<void> {
 
         if (parsed.type === "TransferProgress" || parsed.type === "TransferResumed") {
           if (parsed.transferId) {
-            activeTransferIds.add(parsed.transferId);
-            syncPowerSaveBlocker();
-            refreshTrayMenu();
+            setTransferActive(parsed.transferId, true);
           }
         } else if (
           parsed.type === "TransferCompleted" ||
@@ -380,9 +390,7 @@ async function initNativeEngine(): Promise<void> {
           parsed.type === "TransferPaused"
         ) {
           if (parsed.transferId) {
-            activeTransferIds.delete(parsed.transferId);
-            syncPowerSaveBlocker();
-            refreshTrayMenu();
+            setTransferActive(parsed.transferId, false);
           }
         } else if (parsed.type === "IncomingOffer") {
           const isHidden = !mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible();
@@ -812,30 +820,21 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle("veloce:pauseTransfer", (_event, transferId: string) => {
-    if (!client) return false;
-    activeTransferIds.delete(transferId);
-    syncPowerSaveBlocker();
-    refreshTrayMenu();
-    return client.pauseTransfer(transferId);
+    const paused = client?.pauseTransfer(transferId) ?? false;
+    if (paused) setTransferActive(transferId, false);
+    return paused;
   });
 
   ipcMain.handle("veloce:resumeTransfer", async (_event, transferId: string) => {
     if (!client) return false;
     const resumed = await client.resumeTransfer(transferId);
-    if (resumed) {
-      activeTransferIds.add(transferId);
-      syncPowerSaveBlocker();
-      refreshTrayMenu();
-    }
     return resumed;
   });
 
   ipcMain.handle("veloce:cancelTransfer", (_event, transferId: string) => {
-    if (!client) return false;
-    activeTransferIds.delete(transferId);
-    syncPowerSaveBlocker();
-    refreshTrayMenu();
-    return client.cancelTransfer(transferId);
+    const cancelled = client?.cancelTransfer(transferId) ?? false;
+    if (cancelled) setTransferActive(transferId, false);
+    return cancelled;
   });
 }
 

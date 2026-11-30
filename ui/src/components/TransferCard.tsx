@@ -198,10 +198,15 @@ export const TransferCard = memo(function TransferCard({
         </div>
       </div>
 
-      <div className="progress-track">
+      <div
+        className="progress-track"
+        role="progressbar"
+        aria-label={transfer.label}
+        aria-valuenow={Math.round(pct)}
+      >
         <div
           className={`progress-fill ${transfer.status === "paused" ? "progress-paused" : ""}`}
-          style={{ width: `${pct.toFixed(1)}%` }}
+          style={{ transform: `scaleX(${pct / 100})` }}
         />
       </div>
 

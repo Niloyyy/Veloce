@@ -10,7 +10,7 @@ interface QrCodeCardProps {
 }
 
 export function QrCodeCard({ session, hasRelay, onStopSharing }: QrCodeCardProps) {
-  const [qrDataUrl, setQrDataUrl] = useState<string>("");
+  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
@@ -76,7 +76,9 @@ export function QrCodeCard({ session, hasRelay, onStopSharing }: QrCodeCardProps
           {qrDataUrl ? (
             <img src={qrDataUrl} alt="Share QR Code" width={144} height={144} />
           ) : (
-            <div className="qr-placeholder">Generating QR...</div>
+            <div className="qr-placeholder">
+              {qrDataUrl === null ? "Generating QR..." : "QR unavailable. Copy the code to share."}
+            </div>
           )}
         </div>
 

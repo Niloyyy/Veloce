@@ -7,7 +7,7 @@ import {
   Wifi,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import type { TicketPreview } from "../types/veloce";
 import { formatBytes } from "../utils/format";
 
@@ -19,7 +19,7 @@ interface ReceiveViewProps {
   onJoinSession: (ticketCode: string) => Promise<boolean>;
 }
 
-export function ReceiveView({
+export const ReceiveView = memo(function ReceiveView({
   deviceName,
   outputDir,
   busy,
@@ -183,4 +183,4 @@ export function ReceiveView({
       </form>
     </div>
   );
-}
+});

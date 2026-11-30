@@ -20,12 +20,6 @@
     "package:linux": "npm run build:native:release && npm run build && electron-builder --config electron-builder.yml --linux",
     "package:win": "npm run build:native:release && npm run build && electron-builder --config electron-builder.yml --win"
   },
-  "dependencies": {
-    "lucide-react": "^0.460.0",
-    "qrcode": "^1.5.4",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1"
-  },
   "devDependencies": {
     "@types/node": "^22.10.0",
     "@types/qrcode": "^1.5.5",
@@ -34,6 +28,10 @@
     "@vitejs/plugin-react": "^4.3.4",
     "electron": "^33.2.1",
     "electron-builder": "^25.1.8",
+    "lucide-react": "^0.460.0",
+    "qrcode": "^1.5.4",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
     "typescript": "^5.7.2",
     "vite": "^6.0.3"
   }

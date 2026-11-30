@@ -17,7 +17,7 @@ pub use merkle::MerkleTree;
 mod tests {
     use super::*;
     use std::fs;
-    use std::sync::Arc;
+    use std::sync::{Arc, Barrier};
     use tempfile::tempdir;
 
     #[test]
@@ -203,6 +203,29 @@ mod tests {
             fs::read(dst_dir.path().join("project_bundle/nested/empty.txt")).unwrap(),
             b""
         );
+    }
+
+    #[test]
+    fn concurrent_resume_checkpoints_all_succeed() {
+        let src_dir = tempdir().unwrap();
+        let dst_dir = tempdir().unwrap();
+        let path = src_dir.path().join("checkpoint.bin");
+        fs::write(&path, b"checkpoint").unwrap();
+        let source = ChunkSource::from_paths(&[path], None).unwrap();
+        let assembler = ChunkAssembler::open(dst_dir.path(), source.manifest().clone()).unwrap();
+
+        let writers = 8;
+        let barrier = Barrier::new(writers);
+        std::thread::scope(|scope| {
+            for _ in 0..writers {
+                scope.spawn(|| {
+                    barrier.wait();
+                    for _ in 0..8 {
+                        assembler.persist_state().unwrap();
+                    }
+                });
+            }
+        });
     }
 
     #[tokio::test]

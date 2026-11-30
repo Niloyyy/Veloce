@@ -15,7 +15,7 @@ import {
   UploadCloud,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { memo, useState } from "react";
 import type { PeerDto, StartSessionResult } from "../types/veloce";
 import { QrCodeCard } from "./QrCodeCard";
 
@@ -46,7 +46,7 @@ function parentFolderHint(filePath: string): string {
   return parts.slice(-3, -1).join("/");
 }
 
-export function SendView({
+export const SendView = memo(function SendView({
   peers,
   selectedPaths,
   trustedNodeIds,
@@ -143,7 +143,11 @@ export function SendView({
           e.preventDefault();
           setDragging(true);
         }}
-        onDragLeave={() => setDragging(false)}
+        onDragLeave={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+            setDragging(false);
+          }
+        }}
         onDrop={handleDrop}
       >
         {selectedPaths.length === 0 ? (
@@ -337,6 +341,7 @@ export function SendView({
 
       {activeSession ? (
         <QrCodeCard
+          key={activeSession.qrUri}
           session={activeSession}
           hasRelay={hasRelay}
           onStopSharing={onStopSharing}
@@ -443,4 +448,4 @@ export function SendView({
       </section>
     </div>
   );
-}
+});

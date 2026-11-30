@@ -89,7 +89,12 @@ enum VeloceThemeId {
   }
 }
 
-ThemeData buildVeloceTheme(VeloceThemeId id) {
+final _themes = <VeloceThemeId, ThemeData>{};
+
+ThemeData buildVeloceTheme(VeloceThemeId id) =>
+    _themes.putIfAbsent(id, () => _createVeloceTheme(id));
+
+ThemeData _createVeloceTheme(VeloceThemeId id) {
   final scheme = ColorScheme.fromSeed(
     seedColor: id.seedColor,
     brightness: id.brightness,

@@ -311,7 +311,8 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
   AppStartSessionResult? _activeSession;
   AppEventIncomingOffer? _pendingOffer;
   StreamSubscription<AppEngineEvent>? _eventSub;
-  bool _foregroundServiceActive = false;
+  bool _transferGuardsEnabled = false;
+  Future<void> _transferGuardsUpdate = Future<void>.value();
   bool _disposed = false;
   int _lastProgressNotifyMs = 0;
 
@@ -1365,25 +1366,31 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _syncActiveTransferGuards() async {
-    final hasActive = activeTransferCount > 0;
-    if (enableWakelock) {
-      try {
-        await WakelockPlus.toggle(enable: hasActive);
-      } catch (_) {
-        // Ignore in headless/test environments.
+  Future<void> _syncActiveTransferGuards() {
+    final activeCount = _disposed ? 0 : activeTransferCount;
+    final hasActive = activeCount > 0;
+    if (hasActive == _transferGuardsEnabled) return _transferGuardsUpdate;
+    _transferGuardsEnabled = hasActive;
+
+    // Keep platform calls ordered when a transfer starts and finishes quickly.
+    _transferGuardsUpdate = _transferGuardsUpdate.then((_) async {
+      if (enableWakelock) {
+        try {
+          await WakelockPlus.toggle(enable: hasActive);
+        } catch (_) {
+          // Ignore in headless/test environments.
+        }
       }
-    }
-    if (hasActive && !_foregroundServiceActive) {
-      _foregroundServiceActive = true;
-      await _platform.startForegroundTransferService(
-        title: 'Veloce Transfer Active',
-        body: '$activeTransferCount encrypted QUIC session(s) in progress',
-      );
-    } else if (!hasActive && _foregroundServiceActive) {
-      _foregroundServiceActive = false;
-      await _platform.stopForegroundTransferService();
-    }
+      if (hasActive) {
+        await _platform.startForegroundTransferService(
+          title: 'Veloce Transfer Active',
+          body: '$activeCount encrypted QUIC session(s) in progress',
+        );
+      } else {
+        await _platform.stopForegroundTransferService();
+      }
+    });
+    return _transferGuardsUpdate;
   }
 
   @override
@@ -1392,7 +1399,7 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
     _wifiWatchTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_eventSub?.cancel());
-    unawaited(_platform.stopForegroundTransferService());
+    unawaited(_syncActiveTransferGuards());
     unawaited(_platform.releaseMulticastLock());
     _bridge.shutdown();
     super.dispose();

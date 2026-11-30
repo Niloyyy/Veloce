@@ -396,8 +396,7 @@ pub async fn init_mobile_engine(
 /// Streams all real-time `MobileEngineEvent` updates directly to Dart without blocking the UI isolate.
 #[frb]
 pub async fn subscribe_events(sink: StreamSink<MobileEngineEvent>) -> Result<(), String> {
-    let state = active_state()?;
-    let mut rx = state.engine.subscribe_events();
+    let mut rx = active_state()?.engine.subscribe_events();
     loop {
         match rx.recv().await {
             Ok(evt) => {

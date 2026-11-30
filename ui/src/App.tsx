@@ -7,11 +7,10 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { IncomingOfferModal } from "./components/IncomingOfferModal";
 import { ReceiveView } from "./components/ReceiveView";
 import { SendView } from "./components/SendView";
-import { SettingsModal } from "./components/SettingsModal";
 import { TransferCard } from "./components/TransferCard";
 import { VeloceLogo } from "./components/VeloceLogo";
 import type {
@@ -31,6 +30,14 @@ import { nextThemeId, themeLabel } from "./utils/themes";
 type ActiveTab = "send" | "receive";
 
 const HISTORY_STORAGE_KEY = "veloce.desktopTransferHistory";
+const HISTORY_LIMIT = 100;
+const SettingsModal = lazy(() =>
+  import("./components/SettingsModal").then((mod) => ({ default: mod.SettingsModal })),
+);
+
+function isFinished(record: TransferRecord): boolean {
+  return record.status === "completed" || record.status === "failed" || record.status === "cancelled";
+}
 
 function humanizeError(raw: unknown): string {
   const msg = raw instanceof Error ? raw.message : String(raw);
@@ -50,7 +57,7 @@ function loadSavedHistory(): Record<string, TransferRecord> {
     const parsed = JSON.parse(raw) as TransferRecord[];
     if (!Array.isArray(parsed)) return {};
     const out: Record<string, TransferRecord> = {};
-    for (const item of parsed) {
+    for (const item of parsed.slice(-HISTORY_LIMIT)) {
       if (item && typeof item.transferId === "string" && item.transferId.length > 0) {
         out[item.transferId] = {
           ...item,
@@ -66,15 +73,9 @@ function loadSavedHistory(): Record<string, TransferRecord> {
   }
 }
 
-function persistHistory(records: Record<string, TransferRecord>): void {
+function persistHistory(records: TransferRecord[]): void {
   try {
-    const finished = Object.values(records)
-      .filter(
-        (r) =>
-          r.status === "completed" || r.status === "failed" || r.status === "cancelled",
-      )
-      .slice(-100);
-    localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(finished));
+    localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(records));
   } catch {
     // Ignore storage quota errors.
   }
@@ -102,7 +103,8 @@ export function App() {
   const [transfers, setTransfers] = useState<Record<string, TransferRecord>>(() =>
     loadSavedHistory(),
   );
-  const [pendingOffer, setPendingOffer] = useState<IncomingOfferEvent | null>(null);
+  const [pendingOffers, setPendingOffers] = useState<IncomingOfferEvent[]>([]);
+  const pendingOffer = pendingOffers[0];
   const [busy, setBusy] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
 
@@ -112,6 +114,7 @@ export function App() {
     Map<string, Extract<EngineEvent, { type: "TransferProgress" }>>
   >(new Map());
   const progressRafRef = useRef<number | null>(null);
+  const persistedHistoryRef = useRef<TransferRecord[]>([]);
 
   useEffect(() => {
     trustedPeersRef.current = settings.trustedPeers;
@@ -125,7 +128,9 @@ export function App() {
     return () => {
       if (progressRafRef.current !== null) {
         cancelAnimationFrame(progressRafRef.current);
+        progressRafRef.current = null;
       }
+      pendingProgressRef.current.clear();
     };
   }, []);
 
@@ -135,46 +140,53 @@ export function App() {
   }, [theme]);
 
   useEffect(() => {
-    persistHistory(transfers);
-  }, [transfers]);
-
-  useEffect(() => {
-    if (!window.veloce) {
-      setStatus({
-        ready: false,
-        error: "Electron preload bridge unavailable (running outside Electron).",
-        nodeInfo: null,
-      });
+    const finished = Object.values(transfers).filter(isFinished).slice(-HISTORY_LIMIT);
+    const previous = persistedHistoryRef.current;
+    if (finished.length === previous.length && finished.every((record, i) => record === previous[i])) {
       return;
     }
+    persistHistory(finished);
+    persistedHistoryRef.current = finished;
+  }, [transfers]);
 
-    let unsub: (() => void) | undefined;
-
-    (async () => {
-      const s = await window.veloce!.getStatus();
-      setStatus(s);
-      if (s.settings) {
-        setSettings(s.settings);
-        setTheme(s.settings.theme);
-        setOutputDir(s.settings.downloadDir);
-      } else if (s.defaultOutputDir) {
-        setOutputDir(s.defaultOutputDir);
-      }
-
-      const initialPeers = await window.veloce!.listLocalPeers();
-      setPeers(initialPeers);
-
-      unsub = window.veloce!.onEvent((evt: EngineEvent) => {
-        handleEngineEvent(evt);
+  const acceptIncomingOffer = useCallback(async (offer: IncomingOfferEvent, destination: string) => {
+    const isTextClip =
+      offer.fileCount === 1 &&
+      offer.files.length === 1 &&
+      isTextClipPath(offer.files[0].relativePath);
+    setTransfers((prev) => ({
+      ...prev,
+      [offer.transferId]: {
+        transferId: offer.transferId,
+        label: isTextClip
+          ? `Text from ${offer.senderName}`
+          : `From ${offer.senderName} (${offer.fileCount} ${offer.fileCount === 1 ? "file" : "files"})`,
+        direction: "receive",
+        status: "active",
+        bytesTransferred: 0,
+        totalBytes: offer.totalSize,
+        chunksVerified: 0,
+        totalChunks: 0,
+        speedBytesPerSec: 0,
+        speedHistory: [],
+        etaSeconds: 0,
+        connectionType: offer.connectionType,
+      },
+    }));
+    try {
+      await window.veloce!.acceptIncoming({ transferId: offer.transferId, outputDir: destination });
+    } catch (err) {
+      const error = humanizeError(err);
+      setBannerError(error);
+      setTransfers((prev) => {
+        const existing = prev[offer.transferId];
+        if (!existing || existing.status !== "active") return prev;
+        return { ...prev, [offer.transferId]: { ...existing, status: "failed", error } };
       });
-    })();
-
-    return () => {
-      unsub?.();
-    };
+    }
   }, []);
 
-  const handleEngineEvent = (evt: EngineEvent) => {
+  const handleEngineEvent = useCallback((evt: EngineEvent) => {
     switch (evt.type) {
       case "PeerDiscovered":
         setPeers((prev) => {
@@ -189,38 +201,14 @@ export function App() {
         const isTrusted = trustedPeersRef.current.some(
           (p) => p.nodeId === evt.senderNodeId,
         );
-        const isTextClip =
-          evt.fileCount === 1 &&
-          evt.files.length === 1 &&
-          isTextClipPath(evt.files[0].relativePath);
         const destDir = outputDirRef.current;
 
         if (isTrusted && destDir) {
-          setTransfers((prev) => ({
-            ...prev,
-            [evt.transferId]: {
-              transferId: evt.transferId,
-              label: isTextClip
-                ? `Text from ${evt.senderName}`
-                : `From ${evt.senderName} (${evt.fileCount} ${evt.fileCount === 1 ? "file" : "files"})`,
-              direction: "receive",
-              status: "active",
-              bytesTransferred: 0,
-              totalBytes: evt.totalSize,
-              chunksVerified: 0,
-              totalChunks: 0,
-              speedBytesPerSec: 0,
-              speedHistory: [],
-              etaSeconds: 0,
-              connectionType: evt.connectionType,
-            },
-          }));
-          void window.veloce?.acceptIncoming({
-            transferId: evt.transferId,
-            outputDir: destDir,
-          });
+          void acceptIncomingOffer(evt, destDir);
         } else {
-          setPendingOffer(evt);
+          setPendingOffers((prev) =>
+            prev.some((offer) => offer.transferId === evt.transferId) ? prev : [...prev, evt],
+          );
         }
         break;
       }
@@ -342,7 +330,7 @@ export function App() {
               etaSeconds: 0,
               elapsedMs: evt.elapsedMs > 0 ? evt.elapsedMs : existing?.elapsedMs,
               connectionType: existing?.connectionType ?? "LAN",
-              outputPaths: isReceivedTextClip ? [] : evt.outputPaths,
+              outputPaths: evt.outputPaths,
               textContent: existing?.textContent,
             },
           };
@@ -366,7 +354,7 @@ export function App() {
                 },
               };
             });
-          });
+          }).catch((err: unknown) => setBannerError(humanizeError(err)));
         }
         break;
       }
@@ -398,49 +386,97 @@ export function App() {
         });
         break;
     }
-  };
+  }, [acceptIncomingOffer]);
+
+  useEffect(() => {
+    const bridge = window.veloce;
+    if (!bridge) {
+      setStatus({
+        ready: false,
+        error: "Electron preload bridge unavailable (running outside Electron).",
+        nodeInfo: null,
+      });
+      return;
+    }
+
+    let disposed = false;
+    let buffered: EngineEvent[] | null = [];
+    const unsubscribe = bridge.onEvent((event) => {
+      if (buffered) buffered.push(event);
+      else handleEngineEvent(event);
+    });
+
+    void (async () => {
+      try {
+        const [initialStatus, initialPeers] = await Promise.all([
+          bridge.getStatus(),
+          bridge.listLocalPeers(),
+        ]);
+        if (disposed) return;
+        setStatus(initialStatus);
+        setPeers(initialPeers);
+        const initialOutput = initialStatus.settings?.downloadDir ?? initialStatus.defaultOutputDir;
+        if (initialOutput) {
+          outputDirRef.current = initialOutput;
+          setOutputDir(initialOutput);
+        }
+        if (initialStatus.settings) {
+          trustedPeersRef.current = initialStatus.settings.trustedPeers;
+          setSettings(initialStatus.settings);
+          setTheme(initialStatus.settings.theme);
+        }
+      } catch (err) {
+        if (!disposed) {
+          setStatus({ ready: false, error: humanizeError(err), nodeInfo: null });
+        }
+      } finally {
+        if (!disposed) {
+          const initialEvents = buffered ?? [];
+          buffered = null;
+          initialEvents.forEach(handleEngineEvent);
+        }
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      unsubscribe();
+    };
+  }, [handleEngineEvent]);
 
   const handleStopSharing = useCallback(async () => {
-    setActiveSession((prev) => {
-      if (prev) {
-        void window.veloce?.cancelTransfer(prev.transferId);
-      }
-      return null;
-    });
-  }, []);
+    if (!activeSession) return;
+    setActiveSession(null);
+    try {
+      await window.veloce?.cancelTransfer(activeSession.transferId);
+    } catch (err) {
+      setBannerError(humanizeError(err));
+    }
+  }, [activeSession]);
 
   const handleAddSelectedPaths = useCallback(
     (incoming: string[]) => {
-      if (incoming.length === 0) return;
-      setSelectedPaths((prev) => {
-        const merged = [...prev];
-        let changed = false;
-        for (const p of incoming) {
-          if (p && !merged.includes(p)) {
-            merged.push(p);
-            changed = true;
-          }
-        }
-        if (changed) {
-          void handleStopSharing();
-        }
-        return changed ? merged : prev;
-      });
+      const merged = new Set(selectedPaths);
+      for (const filePath of incoming) {
+        if (filePath) merged.add(filePath);
+      }
+      if (merged.size !== selectedPaths.length) {
+        setSelectedPaths([...merged]);
+        void handleStopSharing();
+      }
     },
-    [handleStopSharing],
+    [handleStopSharing, selectedPaths],
   );
 
   const handleRemoveSelectedPath = useCallback(
     (targetPath: string) => {
-      setSelectedPaths((prev) => {
-        const next = prev.filter((p) => p !== targetPath);
-        if (next.length !== prev.length) {
-          void handleStopSharing();
-        }
-        return next;
-      });
+      const next = selectedPaths.filter((p) => p !== targetPath);
+      if (next.length !== selectedPaths.length) {
+        setSelectedPaths(next);
+        void handleStopSharing();
+      }
     },
-    [handleStopSharing],
+    [handleStopSharing, selectedPaths],
   );
 
   const handleClearSelectedPaths = useCallback(() => {
@@ -448,18 +484,17 @@ export function App() {
     void handleStopSharing();
   }, [handleStopSharing]);
 
-  const handleStartSession = async (paths: string[], targetPeerNodeId?: string) => {
+  const relayAddrs = settings.relayAddrs;
+  const handleStartSession = useCallback(async (paths: string[], targetPeerNodeId?: string) => {
     if (paths.length === 0) return;
     setBusy(true);
     setBannerError(null);
     try {
-      if (!targetPeerNodeId && activeSession) {
-        await window.veloce?.cancelTransfer(activeSession.transferId);
-      }
+      if (!targetPeerNodeId) await handleStopSharing();
       const res = await window.veloce!.startSession({
         paths,
         targetPeerNodeId,
-        relayHints: settings.relayAddrs.length > 0 ? settings.relayAddrs : undefined,
+        relayHints: relayAddrs.length > 0 ? relayAddrs : undefined,
       });
       if (!targetPeerNodeId) {
         setActiveSession(res);
@@ -491,19 +526,20 @@ export function App() {
     } finally {
       setBusy(false);
     }
-  };
+  }, [handleStopSharing, relayAddrs]);
 
-  const handleSendText = async (text: string, targetPeerNodeId?: string) => {
+  const handleSendText = useCallback(async (text: string, targetPeerNodeId?: string) => {
     const trimmed = text.trim();
     if (!trimmed || !window.veloce) return;
     setBusy(true);
     setBannerError(null);
     try {
+      if (!targetPeerNodeId) await handleStopSharing();
       const clip = await window.veloce.createTextClip(trimmed);
       const res = await window.veloce.startSession({
         paths: [clip.path],
         targetPeerNodeId,
-        relayHints: settings.relayAddrs.length > 0 ? settings.relayAddrs : undefined,
+        relayHints: relayAddrs.length > 0 ? relayAddrs : undefined,
       });
       if (!targetPeerNodeId) {
         setActiveSession(res);
@@ -532,9 +568,9 @@ export function App() {
     } finally {
       setBusy(false);
     }
-  };
+  }, [handleStopSharing, relayAddrs]);
 
-  const handleToggleTrustPeer = async (peer: {
+  const handleToggleTrustPeer = useCallback(async (peer: {
     nodeId: string;
     shortId: string;
     deviceName: string;
@@ -560,7 +596,7 @@ export function App() {
     } catch (err) {
       setBannerError(humanizeError(err));
     }
-  };
+  }, [settings.trustedPeers]);
 
   const handleOpenFile = useCallback(async (filePath: string) => {
     const err = await window.veloce?.openPath(filePath);
@@ -580,7 +616,7 @@ export function App() {
     await window.veloce?.openExternalUrl(url);
   }, []);
 
-  const handleJoinSession = async (ticketCode: string): Promise<boolean> => {
+  const handleJoinSession = useCallback(async (ticketCode: string): Promise<boolean> => {
     setBusy(true);
     setBannerError(null);
     try {
@@ -613,18 +649,24 @@ export function App() {
     } finally {
       setBusy(false);
     }
-  };
+  }, [outputDir, settings.parallelStreams]);
 
-  const handleChooseOutputDir = async () => {
-    const dir = await window.veloce?.pickOutputDir();
-    if (dir) setOutputDir(dir);
-  };
+  const handleChooseOutputDir = useCallback(async () => {
+    try {
+      const dir = await window.veloce?.pickOutputDir();
+      if (dir) setOutputDir(dir);
+    } catch (err) {
+      setBannerError(humanizeError(err));
+    }
+  }, []);
 
   const handleToggleTheme = () => {
     const nextTheme: ThemeId = nextThemeId(theme);
     setTheme(nextTheme);
     setSettings((prev) => ({ ...prev, theme: nextTheme }));
-    void window.veloce?.updateSettings({ theme: nextTheme });
+    void window.veloce?.updateSettings({ theme: nextTheme }).catch((err: unknown) => {
+      setBannerError(humanizeError(err));
+    });
   };
 
   const handleSaveSettings = async (next: DesktopSettings) => {
@@ -654,7 +696,7 @@ export function App() {
   const handleAcceptOffer = async (trustSender = false) => {
     if (!pendingOffer || !outputDir) return;
     const offer = pendingOffer;
-    setPendingOffer(null);
+    setPendingOffers((prev) => prev.filter((item) => item.transferId !== offer.transferId));
     if (
       trustSender &&
       !settings.trustedPeers.some((p) => p.nodeId === offer.senderNodeId)
@@ -665,37 +707,18 @@ export function App() {
         deviceName: offer.senderName,
       });
     }
-    const isTextClip =
-      offer.fileCount === 1 &&
-      offer.files.length === 1 &&
-      isTextClipPath(offer.files[0].relativePath);
-    setTransfers((prev) => ({
-      ...prev,
-      [offer.transferId]: {
-        transferId: offer.transferId,
-        label: isTextClip
-          ? `Text from ${offer.senderName}`
-          : `From ${offer.senderName} (${offer.fileCount} ${offer.fileCount === 1 ? "file" : "files"})`,
-        direction: "receive",
-        status: "active",
-        bytesTransferred: 0,
-        totalBytes: offer.totalSize,
-        chunksVerified: 0,
-        totalChunks: 0,
-        speedBytesPerSec: 0,
-        speedHistory: [],
-        etaSeconds: 0,
-        connectionType: offer.connectionType,
-      },
-    }));
-    await window.veloce?.acceptIncoming({ transferId: offer.transferId, outputDir });
+    await acceptIncomingOffer(offer, outputDir);
   };
 
   const handleRejectOffer = async () => {
     if (!pendingOffer) return;
     const offer = pendingOffer;
-    setPendingOffer(null);
-    await window.veloce?.rejectIncoming({ transferId: offer.transferId });
+    setPendingOffers((prev) => prev.filter((item) => item.transferId !== offer.transferId));
+    try {
+      await window.veloce?.rejectIncoming({ transferId: offer.transferId });
+    } catch (err) {
+      setBannerError(humanizeError(err));
+    }
   };
 
   const handlePauseTransfer = useCallback(async (transferId: string) => {
@@ -741,10 +764,7 @@ export function App() {
 
   const handleRemoveTransfer = useCallback(async (transferId: string) => {
     setTransfers((prev) => {
-      const existing = prev[transferId];
-      if (existing && (existing.status === "active" || existing.status === "paused")) {
-        void window.veloce?.cancelTransfer(transferId);
-      }
+      if (!prev[transferId] || !isFinished(prev[transferId])) return prev;
       const next = { ...prev };
       delete next[transferId];
       return next;
@@ -766,10 +786,11 @@ export function App() {
 
   const transferList = Object.values(transfers).reverse();
   const activeCount = transferList.filter((tr) => tr.status === "active").length;
-  const hasFinishedTransfers = transferList.some(
-    (tr) => tr.status === "completed" || tr.status === "failed" || tr.status === "cancelled",
+  const hasFinishedTransfers = transferList.some(isFinished);
+  const trustedNodeIds = useMemo(
+    () => new Set(settings.trustedPeers.map((p) => p.nodeId)),
+    [settings.trustedPeers],
   );
-  const trustedNodeIds = new Set(settings.trustedPeers.map((p) => p.nodeId));
 
   return (
     <div className="app-shell">
@@ -939,6 +960,7 @@ export function App() {
 
       {pendingOffer && (
         <IncomingOfferModal
+          key={pendingOffer.transferId}
           offer={pendingOffer}
           outputDir={outputDir}
           onChangeOutputDir={handleChooseOutputDir}
@@ -948,19 +970,18 @@ export function App() {
       )}
 
       {settingsOpen && (
-        <SettingsModal
-          settings={settings}
-          nodeId={status?.nodeInfo?.nodeId}
-          detectedDeviceName={status?.detectedDeviceName}
-          saving={savingSettings}
-          onPreviewTheme={(nextTheme) => setTheme(nextTheme)}
-          onBrowseDownloadDir={async () => (await window.veloce?.pickOutputDir()) ?? null}
-          onSave={handleSaveSettings}
-          onClose={() => {
-            setTheme(settings.theme);
-            setSettingsOpen(false);
-          }}
-        />
+        <Suspense fallback={null}>
+          <SettingsModal
+            settings={settings}
+            nodeId={status?.nodeInfo?.nodeId}
+            detectedDeviceName={status?.detectedDeviceName}
+            saving={savingSettings}
+            onPreviewTheme={setTheme}
+            onBrowseDownloadDir={async () => (await window.veloce?.pickOutputDir()) ?? null}
+            onSave={handleSaveSettings}
+            onClose={() => setSettingsOpen(false)}
+          />
+        </Suspense>
       )}
     </div>
   );

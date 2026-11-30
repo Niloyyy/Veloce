@@ -60,6 +60,7 @@ pub struct ChunkAssembler {
     bitfield: Mutex<ChunkBitfield>,
     persist_every: u32,
     persist_tracker: Mutex<(u32, Instant)>,
+    checkpoint_lock: Mutex<()>,
 }
 
 impl ChunkAssembler {
@@ -169,6 +170,7 @@ impl ChunkAssembler {
             bitfield: Mutex::new(bitfield),
             persist_every: 16,
             persist_tracker: Mutex::new((0, Instant::now())),
+            checkpoint_lock: Mutex::new(()),
         };
         if (state_existed || any_part_existed || any_finalized_existed) && !assembler.is_complete()
         {
@@ -351,6 +353,9 @@ impl ChunkAssembler {
     /// `reconcile_disk_chunks` validates and salvages any unrecorded chunks on restart; full
     /// file durability is enforced via `sync_all()` during `finalize()`.
     pub fn persist_state(&self) -> Result<()> {
+        // Serialize the snapshot and rename so writers cannot share the temporary file
+        // or replace a newer checkpoint with an older bitfield.
+        let _checkpoint = self.checkpoint_lock.lock().expect("checkpoint lock poisoned");
         let bf_bytes = {
             let bf = self.bitfield.lock().expect("bitfield mutex poisoned");
             bf.as_bytes().to_vec()
