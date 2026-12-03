@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "android", all(test, unix)))]
+mod android_documents;
 pub mod api;
 pub mod frb_generated;
 

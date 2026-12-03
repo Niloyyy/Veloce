@@ -12,6 +12,13 @@ class InstalledApp {
   final String label;
 }
 
+class PickedSendDocument {
+  const PickedSendDocument({required this.uri, required this.name});
+
+  final String uri;
+  final String name;
+}
+
 /// Selected custom destination folder returned by Android SAF (`content://...`) or OS folder picker.
 class PickedSaveFolder {
   const PickedSaveFolder({
@@ -43,9 +50,39 @@ class VelocePlatformService {
   static const MethodChannel _channel = MethodChannel('dev.veloce.p2p/platform');
 
   bool get supportsAppTransfers => Platform.isAndroid;
+  bool get supportsDocumentStreaming => Platform.isAndroid;
+
+  Future<List<PickedSendDocument>> pickSendDocuments({required bool media}) async {
+    final entries = await _platformCall<List<dynamic>>(
+      'pickSendDocuments',
+      'Could not pick files.',
+      {'media': media},
+    );
+    return [
+      for (final entry in entries ?? const [])
+        PickedSendDocument(uri: entry['uri'] as String, name: entry['name'] as String),
+    ];
+  }
+
+  Future<List<String>> openSendDocuments(List<String> uris) async {
+    final references = await _platformCall<List<dynamic>>(
+      'openSendDocuments',
+      'Could not open selected files.',
+      {'uris': uris},
+    );
+    return references?.cast<String>() ?? const [];
+  }
+
+  Future<void> releaseSendDocuments(List<String> references) async {
+    await _platformCall<void>(
+      'releaseSendDocuments',
+      'Could not release selected files.',
+      {'references': references},
+    );
+  }
 
   Future<List<InstalledApp>> listInstalledApps() async {
-    final entries = await _appPackageCall<List<dynamic>>(
+    final entries = await _platformCall<List<dynamic>>(
       'listInstalledApps',
       'Could not list installed apps.',
     );
@@ -59,7 +96,7 @@ class VelocePlatformService {
   }
 
   Future<String> prepareApp(String packageName) async {
-    return await _appPackageCall<String>(
+    return await _platformCall<String>(
           'prepareApp',
           'Could not prepare this app for transfer.',
           {'packageName': packageName},
@@ -68,14 +105,14 @@ class VelocePlatformService {
   }
 
   Future<void> installApp(String source, {required bool isBundle}) async {
-    await _appPackageCall<void>(
+    await _platformCall<void>(
       'installApp',
       'Could not open the Android installer.',
       {'source': source, 'isBundle': isBundle},
     );
   }
 
-  Future<T?> _appPackageCall<T>(
+  Future<T?> _platformCall<T>(
     String method,
     String fallbackMessage, [
     Map<String, Object>? arguments,

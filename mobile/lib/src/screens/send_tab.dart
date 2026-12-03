@@ -43,6 +43,9 @@ class _SendTabState extends State<SendTab> {
 
   Future<List<String>> _pickPaths({FileType type = FileType.any}) async {
     try {
+      if (widget.controller.supportsDocumentStreaming) {
+        return await widget.controller.pickSendDocuments(media: type == FileType.media);
+      }
       final result = await FilePicker.platform.pickFiles(
         allowMultiple: true,
         type: type,
@@ -275,7 +278,7 @@ class _SendTabState extends State<SendTab> {
                           separatorBuilder: (_, __) => const SizedBox(height: 6),
                           itemBuilder: (context, idx) {
                             final path = selected[idx];
-                            final name = _baseName(path);
+                            final name = ctrl.selectedDocumentName(path) ?? _baseName(path);
                             return Container(
                               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                               decoration: BoxDecoration(

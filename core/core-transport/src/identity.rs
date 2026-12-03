@@ -17,6 +17,7 @@ use x509_parser::oid_registry::OID_SIG_ED25519;
 use x509_parser::prelude::*;
 
 use crate::error::{Result, TransportError};
+use crate::streaming::STREAM_ALPN;
 
 /// Ephemeral Ed25519 peer identity backing self-signed TLS 1.3 QUIC authentication.
 ///
@@ -122,7 +123,7 @@ impl PeerIdentity {
             .with_single_cert(vec![self.cert_der()], self.private_key_der())
             .map_err(|e| TransportError::Tls(e.to_string()))?;
 
-        tls.alpn_protocols = vec![ALPN_VELOCE.to_vec()];
+        tls.alpn_protocols = vec![STREAM_ALPN.to_vec(), ALPN_VELOCE.to_vec()];
         tls.max_early_data_size = 0;
 
         let quic_crypto = QuicServerConfig::try_from(tls)
@@ -141,6 +142,15 @@ impl PeerIdentity {
         expected_peer: Option<NodeId>,
         transport: Arc<TransportConfig>,
     ) -> Result<ClientConfig> {
+        self.build_client_config_for_transfer(expected_peer, transport, false)
+    }
+
+    pub(crate) fn build_client_config_for_transfer(
+        &self,
+        expected_peer: Option<NodeId>,
+        transport: Arc<TransportConfig>,
+        streaming: bool,
+    ) -> Result<ClientConfig> {
         let provider = fast_crypto_provider();
         let verifier = Arc::new(Ed25519PeerVerifier::new(
             expected_peer,
@@ -156,6 +166,9 @@ impl PeerIdentity {
             .map_err(|e| TransportError::Tls(e.to_string()))?;
 
         tls.alpn_protocols = vec![ALPN_VELOCE.to_vec()];
+        if streaming {
+            tls.alpn_protocols.insert(0, STREAM_ALPN.to_vec());
+        }
 
         let quic_crypto = QuicClientConfig::try_from(tls)
             .map_err(|e| TransportError::Tls(e.to_string()))?;

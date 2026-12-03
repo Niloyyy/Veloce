@@ -53,7 +53,8 @@ Veloce combines zero-configuration LAN transfers (mDNS auto-discovery + explicit
 - **Pipelined Zero-Extra-Copy Streaming:** Each QUIC stream pipelines multiple chunk requests simultaneously (`Desktop`: 8 streams, 4-deep pipeline, 1–4 MiB chunks, 24 concurrent disk writes; `Mobile`: 4 streams, 2-deep pipeline, 1 MiB chunk ceiling, 6 concurrent disk writes, buffered I/O bypassing `memmap2` to prevent iOS Jetsam OOM kills).
 - **Single-Port QUIC + Signaling Multiplexing (`MagicUdpSocket`):** Uses RFC 9000's fixed bit (`0x40`) to multiplex QUIC packets and `0x1BVLC` signaling packets (STUN reflexive discovery, peer lookup, simultaneous UDP hole-punching, and blind `RelayForward` datagrams) on a single UDP socket. Supports kernel UDP GSO/GRO (`UdpSocketState`) with graceful fallback when mobile kernels restrict `UDP_SEGMENT` or large `SO_RCVBUF`/`SO_SNDBUF` allocations.
 - **Live `Relayed -> Direct-P2P` Upgrade:** Global transfers start immediately over an encrypted relay tunnel if NATs block initial direct probes, then upgrade seamlessly to direct UDP hole-punched QUIC without dropping the transfer or re-sending verified chunks.
-- **Pause & Instant Resume:** Every chunk is verified against the session's BLAKE3 Merkle root before writing via positional `pwrite`/`seek_write` into `.part` files. Verified progress persists atomically in `.veloce-resume-*.state` bitfields; pausing, cancelling, or mobile backgrounding resumes cleanly from the exact remaining chunks.
+- **Android LAN Streaming:** Nearby receivers that support streaming get the offer before the sender reads the file contents. After approval, Veloce reads and checksums chunks directly from the Android document provider and sends them with bounded read-ahead. Streaming supports pausing while the connection is live. Share codes, older receivers, and documents of unknown size use the indexed transfer path.
+- **Indexed Pause & Instant Resume:** The indexed transfer path verifies each chunk against the session's BLAKE3 Merkle root before writing it to disk. Verified progress persists in `.veloce-resume-*.state` bitfields for resuming an interrupted transfer.
 
 ---
 
@@ -62,10 +63,9 @@ Veloce combines zero-configuration LAN transfers (mDNS auto-discovery + explicit
 See [SECURITY.md](SECURITY.md) for the complete threat model and audit details.
 
 - **Ephemeral Ed25519 mTLS 1.3:** Every node generates an ephemeral Ed25519 identity keypair embedded in a self-signed X.509 certificate. Custom `rustls` certificate verifiers cryptographically bind `NodeId == Ed25519 public key` on both client and server sides, defeating MitM attacks even across untrusted relays.
-- **BLAKE3 Merkle Integrity:** Every chunk includes a domain-separated, chunk-index-bound Merkle inclusion proof verified against the session ticket's root hash prior to disk commitment.
+- **BLAKE3 Integrity:** Indexed transfers verify Merkle inclusion proofs. LAN streams verify chunk checksums in order over authenticated QUIC and publish files after validating the offered lengths and stream end.
 - **Blind End-to-End Encrypted Relay:** `veloce-relay` never sees plaintext files, filenames, or TLS keys — it only forwards opaque QUIC/TLS 1.3 ciphertext packets and enforces per-IP token-bucket packet/bandwidth rate limits, anti-amplification control limits, strict 2048 B datagram caps, and peer registration caps.
 - **Path Traversal Defense:** Receiver manifest validation rejects absolute paths, `..` components, NUL bytes, Windows drive prefixes, and symlinks outside the output directory.
-- **Single-`unsafe` Audit:** The entire 8-crate Rust workspace contains strictly **1** `unsafe` call (`memmap2::Mmap::map` read-only mapping in `core/core-storage/src/chunker.rs`, bypassed automatically under `TransferProfile::Mobile`).
 
 ---
 

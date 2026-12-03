@@ -234,6 +234,9 @@ export function App() {
               const next = { ...prev };
               for (const p of batch) {
                 const existing = next[p.transferId];
+                if (existing && p.transferId.startsWith("stream-") && existing.status !== "active") {
+                  continue;
+                }
                 const initialSkipped =
                   existing?.initialChunksVerified ??
                   (p.speedBytesPerSec === 0 && p.chunksVerified > 0
@@ -360,6 +363,7 @@ export function App() {
       }
       case "TransferFailed":
         pendingProgressRef.current.delete(evt.transferId);
+        setPendingOffers((prev) => prev.filter((offer) => offer.transferId !== evt.transferId));
         setTransfers((prev) => {
           const existing = prev[evt.transferId];
           const isCancel = evt.error.toLowerCase().includes("cancel");

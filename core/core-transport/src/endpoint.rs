@@ -7,13 +7,13 @@ use std::time::Duration;
 
 use core_protocol::{
     read_frame, write_frame, ConnectionType, ControlMessage, HandshakeStateMachine, NodeId,
-    SessionRole, SessionTicket, TransferManifest, TransferProfile, MAX_CONTROL_FRAME_SIZE,
+    SessionRole, SessionTicket, TransferProfile, MAX_CONTROL_FRAME_SIZE,
     PROTOCOL_VERSION,
 };
 use core_storage::ChunkSource;
 use quinn::{Endpoint, EndpointConfig, TransportConfig};
 use rand::RngCore;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -27,9 +27,11 @@ use crate::lan_lane::LanTcpLane;
 use crate::magic_socket::{MagicUdpSocket, PathChangeEvent};
 use crate::nat::NatCoordinator;
 use crate::port_map::{try_map_udp_port, PortMappingLease};
+use crate::streaming::{self, StreamFile, StreamInput, StreamOffer};
 use crate::transfer::{
     graceful_close, run_receiver_session_with_lan_lane, run_sender_session_with_lan_lane,
-    send_and_receive_hello, TransferProgress, TransferSummary, DEFAULT_PARALLEL_STREAMS,
+    send_and_receive_hello, TransferDirection, TransferProgress, TransferSummary,
+    DEFAULT_PARALLEL_STREAMS,
 };
 
 /// Decision returned by the application / UI for an incoming LAN push transfer offer.
@@ -45,7 +47,8 @@ pub struct IncomingOffer {
     pub transfer_id: String,
     pub sender_node_id: NodeId,
     pub sender_name: String,
-    pub manifest: TransferManifest,
+    pub files: Vec<StreamFile>,
+    pub total_size: u64,
     pub connection_type: ConnectionType,
     pub responder: oneshot::Sender<IncomingOfferDecision>,
 }
@@ -102,6 +105,7 @@ pub struct VeloceEndpoint {
     discovery: Option<LanDiscovery>,
     hosted_sessions: Arc<RwLock<HashMap<[u8; 16], HostedSession>>>,
     active_cancellations: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    stream_controls: Mutex<HashMap<String, (TransferDirection, watch::Sender<bool>)>>,
     port_mapping: Mutex<Option<PortMappingLease>>,
     progress_tx: mpsc::UnboundedSender<TransferProgress>,
     outcomes_tx: mpsc::UnboundedSender<EndpointSessionOutcome>,
@@ -263,6 +267,7 @@ impl VeloceEndpoint {
             discovery,
             hosted_sessions,
             active_cancellations,
+            stream_controls: Mutex::new(HashMap::new()),
             port_mapping: Mutex::new(None),
             progress_tx,
             outcomes_tx,
@@ -959,74 +964,19 @@ impl VeloceEndpoint {
         source: Arc<ChunkSource>,
         connection_type: ConnectionType,
     ) -> Result<TransferSummary> {
-        if target_addrs.is_empty() {
-            return Err(TransportError::Connection(
-                "LAN peer has no candidate socket addresses".into(),
-            ));
-        }
-
         let transfer_id = hex::encode(&source.manifest().session_id[..8]);
-        let cancel = self.cancel.child_token();
-        self.active_cancellations
-            .lock()
-            .expect("cancellations lock poisoned")
-            .insert(transfer_id.clone(), cancel.clone());
-
-        let conn = if target_addrs.len() == 1 {
-            self.connect_verified_with_timeout(target_addrs[0], target_node_id, Duration::from_secs(15))
-                .await?
-        } else {
-            let supports_v4 = self.magic_socket.supports_ipv4();
-            let supports_v6 = self.magic_socket.supports_ipv6();
-            let client_cfg = self
-                .identity
-                .build_client_config(target_node_id, Arc::clone(&self.transport_config))?;
-            let server_name = target_node_id
-                .map(|id| format!("{}.veloce.local", id.to_base32()))
-                .unwrap_or_else(|| "veloce.local".into());
-
-            let mut racers: JoinSet<Result<quinn::Connection>> = JoinSet::new();
-            for &addr in target_addrs
-                .iter()
-                .filter(|a| (a.is_ipv4() && supports_v4) || (a.is_ipv6() && supports_v6))
-                .take(8)
-            {
-                let ep = self.endpoint.clone();
-                let cfg = client_cfg.clone();
-                let sni = server_name.clone();
-                racers.spawn(async move {
-                    let connecting = ep.connect_with(cfg, addr, &sni)?;
-                    let c = tokio::time::timeout(Duration::from_secs(15), connecting)
-                        .await
-                        .map_err(|_| TransportError::Timeout(format!("QUIC connect to {addr}")))??;
-                    Ok(c)
-                });
-            }
-
-            let mut connected: Option<quinn::Connection> = None;
-            let mut last_err: Option<TransportError> = None;
-            while let Some(joined) = racers.join_next().await {
-                match joined {
-                    Ok(Ok(c)) => {
-                        racers.abort_all();
-                        connected = Some(c);
-                        break;
-                    }
-                    Ok(Err(e)) => last_err = Some(e),
-                    Err(e) => last_err = Some(TransportError::Connection(e.to_string())),
-                }
-            }
-            match connected {
-                Some(c) => c,
-                None => {
-                    self.active_cancellations
-                        .lock()
-                        .expect("cancellations lock poisoned")
-                        .remove(&transfer_id);
-                    return Err(last_err.unwrap_or_else(|| {
-                        TransportError::Connection("failed to connect to LAN peer".into())
-                    }));
-                }
+        let cancel = self.prepare_transfer_cancellation(&transfer_id);
+        let result = self
+            .connect_lan_peer(target_node_id, target_addrs, false)
+            .await;
+        let conn = match result {
+            Ok(connection) => connection,
+            Err(error) => {
+                self.active_cancellations
+                    .lock()
+                    .expect("cancellations lock poisoned")
+                    .remove(&transfer_id);
+                return Err(error);
             }
         };
         let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await?;
@@ -1065,6 +1015,233 @@ impl VeloceEndpoint {
             .remove(&transfer_id);
         graceful_close(&conn).await;
         summary
+    }
+
+    async fn connect_lan_peer(
+        &self,
+        target_node_id: Option<NodeId>,
+        target_addrs: &[SocketAddr],
+        streaming: bool,
+    ) -> Result<quinn::Connection> {
+        if target_addrs.is_empty() {
+            return Err(TransportError::Connection(
+                "LAN peer has no candidate addresses".into(),
+            ));
+        }
+        if !streaming && target_addrs.len() == 1 {
+            return self
+                .connect_verified_with_timeout(
+                    target_addrs[0],
+                    target_node_id,
+                    Duration::from_secs(15),
+                )
+                .await;
+        }
+        let client_cfg = self.identity.build_client_config_for_transfer(
+            target_node_id,
+            Arc::clone(&self.transport_config),
+            streaming,
+        )?;
+        let sni = target_node_id
+            .map(|id| format!("{}.veloce.local", id.to_base32()))
+            .unwrap_or_else(|| "veloce.local".into());
+
+        let mut racers = JoinSet::new();
+        for &addr in target_addrs
+            .iter()
+            .filter(|addr| {
+                (addr.is_ipv4() && self.magic_socket.supports_ipv4())
+                    || (addr.is_ipv6() && self.magic_socket.supports_ipv6())
+            })
+            .take(8)
+        {
+            let connecting = self.endpoint.connect_with(client_cfg.clone(), addr, &sni);
+            racers.spawn(async move {
+                Ok::<_, TransportError>(
+                    tokio::time::timeout(Duration::from_secs(15), connecting?)
+                        .await
+                        .map_err(|_| {
+                            TransportError::Timeout(format!("QUIC connect to {addr}"))
+                        })??,
+                )
+            });
+        }
+        let mut last_err = None;
+        while let Some(joined) = racers.join_next().await {
+            match joined {
+                Ok(Ok(connection)) => return Ok(connection),
+                Ok(Err(error)) => last_err = Some(error),
+                Err(error) => last_err = Some(TransportError::Connection(error.to_string())),
+            }
+        }
+        Err(last_err
+            .unwrap_or_else(|| TransportError::Connection("no reachable LAN addresses".into())))
+    }
+
+    /// Negotiates streaming over TLS. Older peers continue to negotiate the existing protocol.
+    pub async fn connect_streaming_peer(
+        &self,
+        target_node_id: NodeId,
+        target_addrs: &[SocketAddr],
+    ) -> Result<Option<quinn::Connection>> {
+        let connection = self
+            .connect_lan_peer(Some(target_node_id), target_addrs, true)
+            .await?;
+        if streaming::is_streaming(&connection) {
+            Ok(Some(connection))
+        } else {
+            connection.close(0u32.into(), b"legacy peer");
+            Ok(None)
+        }
+    }
+
+    pub fn start_stream(
+        self: &Arc<Self>,
+        connection: quinn::Connection,
+        offer: StreamOffer,
+        inputs: Vec<StreamInput>,
+    ) -> Result<()> {
+        if offer.files.len() != inputs.len() {
+            return Err(TransportError::Connection(
+                "stream inputs do not match the offer".into(),
+            ));
+        }
+        let id = offer.transfer_id();
+        let direction = TransferDirection::Send;
+        let pause = self.register_stream(&id, direction)?;
+        let cancel = self.prepare_transfer_cancellation(&id);
+        let endpoint = Arc::clone(self);
+        tokio::spawn(async move {
+            let result = tokio::select! {
+                result = streaming::send(&connection, offer, inputs, &endpoint.progress_tx, pause) => result,
+                _ = connection.closed() => Err(TransportError::Connection("receiver disconnected".into())),
+                _ = cancel.cancelled() => Err(TransportError::Cancelled("cancelled by user".into())),
+            };
+            endpoint.finish_stream(id, direction, result);
+            graceful_close(&connection).await;
+        });
+        Ok(())
+    }
+
+    fn register_stream(
+        &self,
+        id: &str,
+        direction: TransferDirection,
+    ) -> Result<watch::Receiver<bool>> {
+        let mut controls = self
+            .stream_controls
+            .lock()
+            .expect("stream controls lock poisoned");
+        if controls.contains_key(id) {
+            return Err(TransportError::Connection(
+                "duplicate streaming transfer".into(),
+            ));
+        }
+        let (tx, rx) = watch::channel(false);
+        controls.insert(id.to_owned(), (direction, tx));
+        Ok(rx)
+    }
+
+    pub fn set_stream_paused(&self, id: &str, paused: bool) -> Option<TransferDirection> {
+        let controls = self
+            .stream_controls
+            .lock()
+            .expect("stream controls lock poisoned");
+        let (direction, tx) = controls.get(id)?;
+        tx.send_if_modified(|old| {
+            let changed = *old != paused;
+            *old = paused;
+            changed
+        })
+        .then_some(*direction)
+    }
+
+    fn finish_stream(
+        &self,
+        id: String,
+        direction: TransferDirection,
+        result: Result<TransferSummary>,
+    ) {
+        self.stream_controls
+            .lock()
+            .expect("stream controls lock poisoned")
+            .remove(&id);
+        self.active_cancellations
+            .lock()
+            .expect("cancellations lock poisoned")
+            .remove(&id);
+        let outcome = match result {
+            Ok(summary) => EndpointSessionOutcome::Completed {
+                transfer_id: id,
+                direction,
+                summary,
+            },
+            Err(TransportError::Rejected(_)) if direction == TransferDirection::Receive => return,
+            Err(error) => EndpointSessionOutcome::Failed {
+                transfer_id: id,
+                direction,
+                error: error.to_string(),
+            },
+        };
+        let _ = self.outcomes_tx.send(outcome);
+    }
+
+    async fn handle_streaming_connection(
+        &self,
+        conn: quinn::Connection,
+        offers_tx: mpsc::UnboundedSender<IncomingOffer>,
+    ) -> Result<()> {
+        let authed_peer = peer_node_id(&conn)?;
+        let (mut tx, mut rx) = tokio::time::timeout(Duration::from_secs(15), conn.accept_bi())
+            .await
+            .map_err(|_| TransportError::Timeout("waiting for a streaming offer".into()))??;
+        let offer: StreamOffer = tokio::time::timeout(
+            Duration::from_secs(15),
+            read_frame(&mut rx, MAX_CONTROL_FRAME_SIZE),
+        )
+        .await
+        .map_err(|_| TransportError::Timeout("reading a streaming offer".into()))??
+        .ok_or_else(|| TransportError::Connection("missing streaming offer".into()))?;
+        let (total_size, _) = offer.totals()?;
+        let id = offer.transfer_id();
+        let direction = TransferDirection::Receive;
+        let pause = self.register_stream(&id, direction)?;
+        let cancel = self.prepare_transfer_cancellation(&id);
+        let (responder, decision) = oneshot::channel();
+        let result = async {
+            offers_tx.send(IncomingOffer {
+                transfer_id: id.clone(),
+                sender_node_id: authed_peer,
+                sender_name: offer.sender_name.clone(),
+                files: offer.files.clone(),
+                total_size,
+                connection_type: ConnectionType::Lan,
+                responder,
+            }).map_err(|_| TransportError::Rejected("no offer handler".into()))?;
+
+            let decision = tokio::select! {
+                decision = decision => decision.unwrap_or_else(|_| IncomingOfferDecision::Reject {
+                    reason: "offer dismissed".into(),
+                }),
+                _ = conn.closed() => return Err(TransportError::Connection("sender disconnected".into())),
+                _ = cancel.cancelled() => return Err(TransportError::Cancelled("cancelled by user".into())),
+            };
+            match decision {
+                IncomingOfferDecision::Accept { output_dir } => {
+                    streaming::receive(&conn, offer, output_dir, tx, rx, &self.progress_tx, pause, cancel).await
+                }
+                IncomingOfferDecision::Reject { reason } => {
+                    write_frame(&mut tx, &ControlMessage::Reject { reason: reason.clone() }, MAX_CONTROL_FRAME_SIZE).await?;
+                    if tx.finish().is_ok() {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), tx.stopped()).await;
+                    }
+                    Err(TransportError::Rejected(reason))
+                }
+            }
+        }.await;
+        self.finish_stream(id, direction, result);
+        graceful_close(&conn).await;
+        Ok(())
     }
 
     /// Pauses a hosted outgoing session (rejecting new pulls and stopping active data streams).
@@ -1309,6 +1486,9 @@ impl VeloceEndpoint {
         offers_tx: mpsc::UnboundedSender<IncomingOffer>,
         parallel_streams: usize,
     ) -> Result<()> {
+        if streaming::is_streaming(&conn) {
+            return self.handle_streaming_connection(conn, offers_tx).await;
+        }
         let authed_peer = peer_node_id(&conn)?;
         let (mut ctrl_send, mut ctrl_recv) = conn.accept_bi().await?;
 
@@ -1479,7 +1659,15 @@ impl VeloceEndpoint {
                 } else {
                     sender_name
                 },
-                manifest: manifest.clone(),
+                files: manifest
+                    .files
+                    .iter()
+                    .map(|entry| StreamFile {
+                        relative_path: entry.relative_path.clone(),
+                        size: entry.size,
+                    })
+                    .collect(),
+                total_size: manifest.total_size,
                 connection_type: conn_type,
                 responder: resp_tx,
             };

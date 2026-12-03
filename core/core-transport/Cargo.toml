@@ -19,6 +19,7 @@ rcgen.workspace = true
 rustls.workspace = true
 serde.workspace = true
 socket2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -32,5 +33,4 @@ getifs.workspace = true
 if-addrs.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 veloce-relay = { path = "../../relay" }

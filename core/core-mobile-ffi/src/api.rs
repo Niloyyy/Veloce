@@ -420,6 +420,18 @@ pub async fn start_session(
     relay_hints: Vec<String>,
 ) -> Result<MobileStartSessionResult, String> {
     let state = active_state()?;
+    #[cfg(target_os = "android")]
+    return crate::android_documents::start_session(
+        &state.engine,
+        paths,
+        target_peer_node_id,
+        relay_hints,
+        std::path::Path::new(&state.default_download_dir),
+    )
+    .await
+    .map(MobileStartSessionResult::from);
+
+    #[cfg(not(target_os = "android"))]
     state
         .engine
         .start_session(paths, target_peer_node_id, relay_hints)

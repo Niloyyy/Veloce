@@ -7,7 +7,7 @@ use core_protocol::{ConnectionType, NodeId, SessionTicket, TransferProfile};
 use core_storage::ChunkSource;
 use core_transport::{
     DiscoveryEvent, EndpointOptions, EndpointSessionOutcome, IncomingOfferDecision, LocalPeer,
-    TransferDirection, VeloceEndpoint,
+    StreamFile, StreamInput, StreamOffer, TransferDirection, VeloceEndpoint, STREAM_CHUNK_SIZE,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -231,6 +231,52 @@ pub struct VeloceEngine {
 }
 
 impl VeloceEngine {
+    /// Try the negotiated LAN streaming mode without reading source file contents.
+    pub async fn try_start_streaming(
+        &self,
+        target_peer_node_id: &str,
+        files: Vec<StreamFile>,
+        inputs: Vec<StreamInput>,
+    ) -> Result<Option<StartSessionResultDto>> {
+        let target = NodeId::parse(target_peer_node_id)?;
+        let peer = self
+            .endpoint
+            .local_peers()
+            .into_iter()
+            .find(|peer| peer.node_id == target)
+            .ok_or_else(|| {
+                FfiError::InvalidArgument("Nearby device is no longer available".into())
+            })?;
+        let offer = StreamOffer::new(self.endpoint.device_name().to_owned(), files)?;
+        let (total_size, total_chunks) = offer.totals()?;
+        let Some(connection) = self
+            .endpoint
+            .connect_streaming_peer(target, &peer.addresses)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let result = StartSessionResultDto {
+            transfer_id: offer.transfer_id(),
+            ticket_code: String::new(),
+            qr_uri: String::new(),
+            total_size,
+            total_chunks,
+            chunk_size: STREAM_CHUNK_SIZE,
+            file_count: offer.files.len() as u32,
+            files: offer
+                .files
+                .iter()
+                .map(|file| FileSummaryDto {
+                    relative_path: file.relative_path.clone(),
+                    size: file.size,
+                })
+                .collect(),
+        };
+        self.endpoint.start_stream(connection, offer, inputs)?;
+        Ok(Some(result))
+    }
+
     /// Initializes the underlying QUIC BBR endpoint, mDNS discovery, NAT/relay coordinator,
     /// and background event aggregation tasks.
     pub async fn init(config: EngineConfigDto) -> Result<Arc<Self>> {
@@ -351,7 +397,6 @@ impl VeloceEngine {
                     item = channels.incoming_offers.recv() => {
                         let Some(offer) = item else { break };
                         let files = offer
-                            .manifest
                             .files
                             .iter()
                             .map(|f| FileSummaryDto {
@@ -369,8 +414,8 @@ impl VeloceEngine {
                             sender_node_id: offer.sender_node_id.to_base32(),
                             sender_short_id: offer.sender_node_id.short_id(),
                             sender_name: offer.sender_name,
-                            file_count: offer.manifest.files.len() as u32,
-                            total_size: offer.manifest.total_size,
+                            file_count: offer.files.len() as u32,
+                            total_size: offer.total_size,
                             files,
                             connection_type: offer.connection_type.as_str().into(),
                         });
@@ -381,6 +426,7 @@ impl VeloceEngine {
 
         // Forward session completion/failure outcomes for hosted global sends & incoming LAN receives.
         let tx_outcomes = events_tx.clone();
+        let pending_outcomes = Arc::clone(&pending_offers);
         let cancel_outcomes = cancel.clone();
         tokio::spawn(async move {
             loop {
@@ -405,6 +451,7 @@ impl VeloceEngine {
                                 });
                             }
                             EndpointSessionOutcome::Failed { transfer_id, direction, error } => {
+                                pending_outcomes.lock().expect("pending_offers lock poisoned").remove(&transfer_id);
                                 let _ = tx_outcomes.send(EngineEvent::TransferFailed {
                                     transfer_id,
                                     direction: direction_str(direction).into(),
@@ -781,6 +828,13 @@ impl VeloceEngine {
     /// Pauses an active transfer while preserving verified chunks in `.veloce-resume-*.state`
     /// so `resume_transfer` continues from the exact missing chunks without re-transferring data.
     pub fn pause_transfer(&self, transfer_id: &str) -> bool {
+        if let Some(direction) = self.endpoint.set_stream_paused(transfer_id, true) {
+            let _ = self.events_tx.send(EngineEvent::TransferPaused {
+                transfer_id: transfer_id.to_owned(),
+                direction: direction_str(direction).into(),
+            });
+            return true;
+        }
         let (direction, hosted) = {
             let mut map = self
                 .managed_transfers
@@ -811,6 +865,13 @@ impl VeloceEngine {
 
     /// Resumes a previously paused transfer using its saved `.veloce-resume-*.state` bitfield.
     pub async fn resume_transfer(&self, transfer_id: &str) -> Result<bool> {
+        if let Some(direction) = self.endpoint.set_stream_paused(transfer_id, false) {
+            let _ = self.events_tx.send(EngineEvent::TransferResumed {
+                transfer_id: transfer_id.to_owned(),
+                direction: direction_str(direction).into(),
+            });
+            return Ok(true);
+        }
         let resume_plan = {
             let mut map = self
                 .managed_transfers
@@ -861,10 +922,9 @@ impl VeloceEngine {
             .expect("pending_offers lock poisoned")
             .remove(transfer_id)
             .ok_or_else(|| FfiError::OfferNotFound(transfer_id.to_string()))?;
-        let _ = responder.send(IncomingOfferDecision::Accept {
+        responder.send(IncomingOfferDecision::Accept {
             output_dir: PathBuf::from(output_dir),
-        });
-        Ok(())
+        }).map_err(|_| FfiError::OfferNotFound(transfer_id.to_owned()))
     }
 
     /// Rejects a pending incoming LAN transfer offer.

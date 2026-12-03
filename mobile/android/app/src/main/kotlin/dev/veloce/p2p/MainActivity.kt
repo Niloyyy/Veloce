@@ -27,6 +27,7 @@ import java.io.FileInputStream
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -34,12 +35,16 @@ class MainActivity : FlutterActivity() {
     private val channelName = "dev.veloce.p2p/platform"
     private val requestCodePickFolder = 4091
     private val requestCodeAllowInstall = 4092
+    private val requestCodeSendDocuments = 4093
     private var multicastLock: WifiManager.MulticastLock? = null
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val documentExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingFolderResult: MethodChannel.Result? = null
     private val appPackages by lazy { AppPackages(applicationContext) }
+    private val sendDocuments by lazy { SendDocuments(contentResolver) }
     private var pendingAppInstall: AppInstallRequest? = null
+    private var pendingSendDocuments: MethodChannel.Result? = null
 
     private data class AppInstallRequest(
         val source: String,
@@ -126,8 +131,15 @@ class MainActivity : FlutterActivity() {
                         val displayName = call.argument<String>("displayName")
                         result.success(openExportedFile(uriStr, displayName))
                     }
-                    "listInstalledApps" -> runAppPackageTask(result) { appPackages.listInstalledApps() }
-                    "prepareApp" -> runAppPackageTask(result) {
+                    "listInstalledApps" -> runPlatformIo(result) { appPackages.listInstalledApps() }
+                    "pickSendDocuments" -> pickSendDocuments(call.argument<Boolean>("media") == true, result)
+                    "openSendDocuments" -> runPlatformIo(result, documentExecutor) {
+                        sendDocuments.open(call.argument<List<String>>("uris").orEmpty())
+                    }
+                    "releaseSendDocuments" -> runPlatformIo(result, documentExecutor) {
+                        sendDocuments.release(call.argument<List<String>>("references").orEmpty())
+                    }
+                    "prepareApp" -> runPlatformIo(result) {
                         appPackages.prepareApp(requireNotNull(call.argument<String>("packageName")))
                     }
                     "installApp" -> {
@@ -148,13 +160,35 @@ class MainActivity : FlutterActivity() {
             }
     }
 
-    private fun runAppPackageTask(result: MethodChannel.Result, task: () -> Any) {
-        ioExecutor.execute {
+    @Suppress("DEPRECATION")
+    private fun pickSendDocuments(media: Boolean, result: MethodChannel.Result) {
+        if (pendingSendDocuments != null) {
+            result.error("document_picker", "The file picker is already open.", null)
+            return
+        }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            type = "*/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            if (media) putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+        }
+        pendingSendDocuments = result
+        try {
+            startActivityForResult(intent, requestCodeSendDocuments)
+        } catch (_: Exception) {
+            pendingSendDocuments = null
+            result.error("document_picker", "Could not open the Android file picker.", null)
+        }
+    }
+
+    private fun runPlatformIo(result: MethodChannel.Result, executor: Executor = ioExecutor, task: () -> Any) {
+        executor.execute {
             try {
                 val value = task()
                 mainHandler.post { result.success(value) }
             } catch (error: Exception) {
-                mainHandler.post { result.error("app_package", error.localizedMessage, null) }
+                mainHandler.post { result.error("platform_io", error.localizedMessage, null) }
             }
         }
     }
@@ -315,6 +349,16 @@ class MainActivity : FlutterActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == requestCodeSendDocuments) {
+            val callback = pendingSendDocuments ?: return
+            pendingSendDocuments = null
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                runPlatformIo(callback, documentExecutor) { sendDocuments.describe(data) }
+            } else {
+                callback.success(emptyList<Any>())
+            }
+            return
+        }
         if (requestCode == requestCodeAllowInstall) {
             val request = pendingAppInstall ?: return
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {
@@ -946,9 +990,12 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        pendingSendDocuments?.success(emptyList<Any>())
+        pendingSendDocuments = null
         pendingAppInstall?.result?.error("app_install", "App install was interrupted. Try again from Transfers.", null)
         pendingAppInstall = null
         releaseMulticastLock()
+        documentExecutor.shutdown()
         ioExecutor.shutdown()
         super.onDestroy()
     }

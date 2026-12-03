@@ -8,9 +8,8 @@
    - Custom `rustls` `ServerCertVerifier` and `ClientCertVerifier` implementations extract the Ed25519 SubjectPublicKeyInfo from the peer certificate and require an exact match against the expected `NodeId`. Connections are terminated during the TLS 1.3 handshake if identities do not match.
 
 2. **Chunk Integrity & Resume Safety (BLAKE3 Merkle Tree)**
-   - Every transfer manifest is indexed into a binary BLAKE3 Merkle tree with domain-separated leaf hashes bound to `(chunk_index, chunk_bytes)` and internal node hashes.
-   - Each received chunk includes its Merkle inclusion proof and is verified against the session ticket's 32-byte root hash **before** writing to `.part` files or updating `.veloce-resume-*.state` bitfields.
-   - Corrupt, reordered, or forged chunks are rejected prior to disk persistence.
+   - Indexed transfers verify each chunk's Merkle inclusion proof against the offered root before writing it to a partial file or updating the resume bitfield.
+   - LAN streaming verifies BLAKE3 chunk checksums in order on a mutually authenticated QUIC stream. The receiver publishes files after verifying their offered lengths and the authenticated end of the stream.
 
 3. **Path Traversal & Filesystem Isolation**
    - `core-protocol` validates every manifest `relative_path`, rejecting empty segments, `.` / `..` traversal components, leading slashes, Windows drive prefixes, backslashes, NUL bytes, and control characters.
@@ -25,7 +24,8 @@
      - Bounded peer table (`10,000` global peers, `16` peers per IP, `8` local addresses per peer, `65,536` tracked rate-limit IPs).
 
 5. **Memory Safety (`unsafe` Audit)**
-   - The entire 8-crate Rust workspace contains strictly **1** `unsafe` call: read-only `memmap2::Mmap::map` in `core/core-storage/src/chunker.rs` (documented with safety invariants, fallback to buffered I/O on failure, and bypassed completely under `TransferProfile::Mobile`).
+   - The read-only memory mapping in `core/core-storage/src/chunker.rs` is bypassed under `TransferProfile::Mobile`.
+   - The Android document bridge takes ownership of a file descriptor detached by the platform picker via JNI. Rust closes the descriptor when the transfer or registration is dropped.
    - All network deserialization (`postcard` wire frames, `veloce1...` tickets, `0x1BVLC` UDP signaling headers) enforces explicit upper bounds before allocation and is covered by adversarial boundary unit tests.
 
 ## Reporting a Vulnerability

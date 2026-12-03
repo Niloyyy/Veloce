@@ -21,6 +21,7 @@ class FakeRustBridge implements VeloceRustBridge {
   final List<String> pausedIds = [];
   final List<String> resumedIds = [];
   final List<String> acceptedIds = [];
+  List<String>? lastSentPaths;
 
   @override
   Future<void> initRuntime() async {}
@@ -53,6 +54,7 @@ class FakeRustBridge implements VeloceRustBridge {
     String? targetPeerNodeId,
     required List<String> relayHints,
   }) async {
+    lastSentPaths = paths;
     return const AppStartSessionResult(
       transferId: 'tr1',
       ticketCode: 'veloce1testcode',
@@ -223,7 +225,53 @@ class AppTransferPlatformService extends RecordingPlatformService {
   }
 }
 
+class StreamingDocumentsPlatformService extends RecordingPlatformService {
+  static const uri = 'content://documents/large-file';
+  static const reference = 'veloce-document:1/large-file.bin';
+  final List<String> openedUris = [];
+  final List<String> releasedReferences = [];
+
+  @override
+  bool get supportsDocumentStreaming => true;
+
+  @override
+  Future<List<PickedSendDocument>> pickSendDocuments({required bool media}) async =>
+      const [PickedSendDocument(uri: uri, name: 'large-file.bin')];
+
+  @override
+  Future<List<String>> openSendDocuments(List<String> uris) async {
+    openedUris.addAll(uris);
+    return [reference];
+  }
+
+  @override
+  Future<void> releaseSendDocuments(List<String> references) async {
+    releasedReferences.addAll(references);
+  }
+}
+
 void main() {
+  test('Android document selection opens the source only when sending', () async {
+    final platform = StreamingDocumentsPlatformService();
+    final bridge = FakeRustBridge();
+    final controller = VeloceController(
+      bridge: bridge,
+      platformService: platform,
+      enableWakelock: false,
+    );
+    addTearDown(controller.dispose);
+
+    final documents = await controller.pickSendDocuments(media: false);
+    controller.addSelectedPaths(documents);
+    expect(controller.selectedDocumentName(documents.single), 'large-file.bin');
+    expect(platform.openedUris, isEmpty);
+
+    expect(await controller.startSession(documents, targetPeerNodeId: 'peer'), isTrue);
+    expect(platform.openedUris, [StreamingDocumentsPlatformService.uri]);
+    expect(bridge.lastSentPaths, [StreamingDocumentsPlatformService.reference]);
+    expect(platform.releasedReferences, bridge.lastSentPaths);
+  });
+
   testWidgets('Select Apps adds the chosen Android app to the send queue', (tester) async {
     final controller = VeloceController(
       bridge: FakeRustBridge(),

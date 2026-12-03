@@ -6,6 +6,7 @@ pub mod lan_lane;
 pub mod magic_socket;
 pub mod nat;
 pub mod port_map;
+mod streaming;
 pub mod transfer;
 
 pub use discovery::{
@@ -25,6 +26,7 @@ pub use identity::{
 pub use magic_socket::{MagicUdpSocket, PathChangeEvent};
 pub use nat::{NatConnectPlan, NatCoordinator};
 pub use port_map::{try_map_udp_port, PortMapProtocol, PortMappingLease};
+pub use streaming::{StreamFile, StreamInput, StreamOffer, STREAM_CHUNK_SIZE};
 pub use transfer::{
     run_receiver_session, run_receiver_session_with_profile, run_sender_session, TransferConfig,
     TransferDirection, TransferProgress, TransferSummary, DEFAULT_PARALLEL_STREAMS,
@@ -191,6 +193,89 @@ mod tests {
         assert_eq!(summary.total_bytes, data.len() as u64);
         assert_eq!(fs::read(dst_dir.path().join("hello.dat")).unwrap(), data);
 
+        sender.shutdown();
+        receiver.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lan_stream_delivers_first_chunk_before_the_source_reaches_eof() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+        use tokio::time::timeout;
+
+        let output = tempdir().unwrap();
+        let (sender, mut send_events) = VeloceEndpoint::bind(loopback_opts("Phone")).await.unwrap();
+        let (receiver, mut receive_events) =
+            VeloceEndpoint::bind(loopback_opts("Laptop")).await.unwrap();
+        let connection = sender
+            .connect_streaming_peer(receiver.node_id(), &[receiver.listen_addr()])
+            .await
+            .unwrap()
+            .expect("both peers support streaming");
+        let (reader, writer) = UnixStream::pair().unwrap();
+        writer.set_nonblocking(true).unwrap();
+        let mut writer = tokio::net::UnixStream::from_std(writer).unwrap();
+        let first = vec![0xa5; STREAM_CHUNK_SIZE as usize];
+        let last = b"final bytes";
+        let total = (first.len() + last.len()) as u64;
+        let offer = StreamOffer::new(
+            "Phone".into(),
+            vec![StreamFile {
+                relative_path: "large.bin".into(),
+                size: total,
+            }],
+        )
+        .unwrap();
+        let id = offer.transfer_id();
+        sender
+            .start_stream(
+                connection,
+                offer,
+                vec![StreamInput {
+                    file: fs::File::from(OwnedFd::from(reader)),
+                    offset: 0,
+                }],
+            )
+            .unwrap();
+
+        let incoming = timeout(
+            Duration::from_secs(5),
+            receive_events.incoming_offers.recv(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(incoming.total_size, total);
+        assert_eq!(incoming.files[0].relative_path, "large.bin");
+        incoming
+            .responder
+            .send(IncomingOfferDecision::Accept {
+                output_dir: output.path().to_path_buf(),
+            })
+            .unwrap();
+
+        writer.write_all(&first).await.unwrap();
+        let progress = timeout(Duration::from_secs(5), receive_events.progress_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(progress.bytes_transferred, first.len() as u64);
+        assert!(!output.path().join("large.bin").exists());
+
+        writer.write_all(last).await.unwrap();
+        drop(writer);
+        let outcome = timeout(Duration::from_secs(5), send_events.outcomes_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, EndpointSessionOutcome::Completed {
+            transfer_id, summary, ..
+        } if transfer_id == id && summary.total_bytes == total));
+        let received = fs::read(output.path().join("large.bin")).unwrap();
+        assert_eq!(received, [first.as_slice(), last].concat());
         sender.shutdown();
         receiver.shutdown();
     }

@@ -46,26 +46,38 @@ class _VeloceMobileAppState extends State<VeloceMobileApp> {
     if (offer != null && offer.transferId != _shownOfferId && mounted) {
       _shownOfferId = offer.transferId;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || _controller.pendingOffer == null) return;
+        if (!mounted || _controller.pendingOffer?.transferId != offer.transferId) {
+          return;
+        }
         showModalBottomSheet<void>(
           context: context,
           isDismissible: false,
           builder: (ctx) => ListenableBuilder(
             listenable: _controller,
-            builder: (_, __) => IncomingOfferSheet(
-              offer: offer,
-              saveDestinationLabel: _controller.settings.effectiveSaveLabel,
-              onChooseSaveFolder: () => _controller.chooseCustomSaveFolder(),
-              onAccept: (trustSender) {
-                Navigator.of(ctx).pop();
-                _controller.acceptPendingOffer(trustSender: trustSender);
-                setState(() => _tabIndex = 2);
-              },
-              onReject: () {
-                Navigator.of(ctx).pop();
-                _controller.rejectPendingOffer();
-              },
-            ),
+            builder: (_, __) => _controller.pendingOffer?.transferId != offer.transferId
+                ? SafeArea(
+                    child: ListTile(
+                      title: const Text('This transfer is no longer available.'),
+                      trailing: TextButton(
+                        onPressed: () => Navigator.of(ctx).pop(),
+                        child: const Text('Close'),
+                      ),
+                    ),
+                  )
+                : IncomingOfferSheet(
+                    offer: offer,
+                    saveDestinationLabel: _controller.settings.effectiveSaveLabel,
+                    onChooseSaveFolder: () => _controller.chooseCustomSaveFolder(),
+                    onAccept: (trustSender) {
+                      Navigator.of(ctx).pop();
+                      _controller.acceptPendingOffer(trustSender: trustSender);
+                      setState(() => _tabIndex = 2);
+                    },
+                    onReject: () {
+                      Navigator.of(ctx).pop();
+                      _controller.rejectPendingOffer();
+                    },
+                  ),
           ),
         );
       });

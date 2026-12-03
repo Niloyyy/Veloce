@@ -106,7 +106,7 @@ class TransfersTab extends StatelessWidget {
                 onResume: () => controller.resumeTransfer(item.transferId),
                 onCancel: () => controller.cancelTransfer(item.transferId),
                 onRemove: () => controller.removeTransfer(item.transferId),
-                onRetry: () => controller.resumeTransfer(item.transferId),
+                onRetry: item.isStreaming ? null : () => controller.resumeTransfer(item.transferId),
                 onOpenFile: openIndex < 0
                     ? null
                     : () => controller.openTransferFile(item, fileIndex: openIndex),

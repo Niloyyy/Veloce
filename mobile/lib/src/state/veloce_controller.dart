@@ -96,6 +96,8 @@ class TransferItem {
   final List<String> openUris;
   final String? textContent;
 
+  bool get isStreaming => transferId.startsWith('stream-');
+
   bool get isTerminal =>
       status == TransferStatus.completed ||
       status == TransferStatus.failed ||
@@ -309,6 +311,7 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
   bool _installingApp = false;
   final Set<String> _exportingTransfers = {};
   final List<String> _selectedPaths = [];
+  final Map<String, String> _documentNames = {};
   List<String> _lastWifiAddrs = const [];
   Timer? _wifiWatchTimer;
   bool _pollingWifi = false;
@@ -338,6 +341,7 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
   String? get actionError => _actionError;
   bool get busy => _busy;
   bool get supportsAppTransfers => _platform.supportsAppTransfers;
+  bool get supportsDocumentStreaming => _platform.supportsDocumentStreaming;
   bool get isReady => _nodeInfo != null && _initError == null;
   List<AppPeer> get peers => _peers.values.toList(growable: false);
   List<TrustedPeer> get trustedPeers =>
@@ -444,8 +448,20 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
+  Future<List<String>> pickSendDocuments({required bool media}) async {
+    final documents = await _platform.pickSendDocuments(media: media);
+    if (_disposed) return const [];
+    for (final document in documents) {
+      _documentNames[document.uri] = document.name;
+    }
+    return documents.map((document) => document.uri).toList(growable: false);
+  }
+
+  String? selectedDocumentName(String path) => _documentNames[path];
+
   void removeSelectedPath(String targetPath) {
     final removed = _selectedPaths.remove(targetPath);
+    _documentNames.remove(targetPath);
     if (removed) {
       stopHostingSession();
       _safeNotifyListeners();
@@ -455,6 +471,7 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
   void clearSelectedPaths() {
     if (_selectedPaths.isEmpty) return;
     _selectedPaths.clear();
+    _documentNames.clear();
     stopHostingSession();
     _safeNotifyListeners();
   }
@@ -792,14 +809,27 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
     _busy = true;
     _actionError = null;
     notifyListeners();
+    var references = const <String>[];
     try {
       final relays = _settings.relayHost
           .split(',')
           .map((s) => s.trim())
           .where((s) => s.isNotEmpty)
           .toList();
+      final documentUris = paths.where(_documentNames.containsKey).toList();
+      final List<String> sources;
+      if (documentUris.isEmpty) {
+        sources = paths;
+      } else {
+        references = await _platform.openSendDocuments(documentUris);
+        if (references.length != documentUris.length) {
+          throw Exception('Could not open all selected files.');
+        }
+        final documents = Map<String, String>.fromIterables(documentUris, references);
+        sources = [for (final path in paths) documents[path] ?? path];
+      }
       final res = await _bridge.startSession(
-        paths: paths,
+        paths: sources,
         targetPeerNodeId: targetPeerNodeId,
         relayHints: relays,
       );
@@ -808,7 +838,8 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
         final label = res.fileCount == 1 && res.files.isNotEmpty
             ? res.files.first.relativePath
             : '${res.fileCount} files';
-        _transfers[res.transferId] = TransferItem(
+        final existing = _transfers[res.transferId];
+        _transfers[res.transferId] = existing?.copyWith(label: label) ?? TransferItem(
           transferId: res.transferId,
           label: label,
           direction: 'send',
@@ -828,6 +859,13 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
       _actionError = _humanizeError(err);
       return false;
     } finally {
+      if (references.isNotEmpty) {
+        try {
+          await _platform.releaseSendDocuments(references);
+        } catch (_) {
+          // The engine takes ownership of the document references it uses.
+        }
+      }
       _busy = false;
       _safeNotifyListeners();
     }
@@ -1246,6 +1284,10 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
           :final connectionType,
         ):
         final existing = _transfers[transferId];
+        if (existing?.isStreaming == true &&
+            (existing!.status == TransferStatus.paused || existing.isTerminal)) {
+          return;
+        }
         final initialSkipped = existing != null && existing.initialChunksVerified > 0
             ? existing.initialChunksVerified
             : ((speedBytesPerSec == 0 && chunksVerified > 0) ? chunksVerified : 0);
@@ -1341,6 +1383,7 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
           }
         }
       case AppEventTransferFailed(:final transferId, :final direction, :final error):
+        if (_pendingOffer?.transferId == transferId) _pendingOffer = null;
         final existing = _transfers[transferId];
         final isCancel = error.toLowerCase().contains('cancel');
         final humanized = _humanizeError(error);

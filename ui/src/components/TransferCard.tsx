@@ -157,7 +157,7 @@ export const TransferCard = memo(function TransferCard({
           )}
           {transfer.status === "completed" && (
             <>
-              <span className="status-icon ok" title="Completed and Merkle verified">
+              <span className="status-icon ok" title="Completed and verified">
                 <CheckCircle2 size={17} />
               </span>
               <button
@@ -175,7 +175,8 @@ export const TransferCard = memo(function TransferCard({
               <span className="status-icon err" title={transfer.error ?? "Cancelled"}>
                 <XCircle size={17} />
               </span>
-              {transfer.status === "failed" && transfer.direction === "receive" && (
+              {transfer.status === "failed" && transfer.direction === "receive" &&
+                !transfer.transferId.startsWith("stream-") && (
                 <button
                   className="icon-btn icon-btn-resume"
                   title="Retry transfer"

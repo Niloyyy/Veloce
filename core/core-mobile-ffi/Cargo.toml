@@ -15,7 +15,12 @@ flutter_rust_bridge.workspace = true
 serde.workspace = true
 tokio.workspace = true
 
+[target.'cfg(target_os = "android")'.dependencies]
+core-transport = { path = "../core-transport" }
+tempfile.workspace = true
+
 [dev-dependencies]
+core-transport = { path = "../core-transport" }
 tempfile.workspace = true
 
 [lints.rust]
