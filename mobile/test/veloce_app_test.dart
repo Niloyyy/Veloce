@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:veloce_mobile/src/models/veloce_models.dart';
+import 'package:veloce_mobile/src/screens/send_tab.dart';
 import 'package:veloce_mobile/src/services/platform_service.dart';
 import 'package:veloce_mobile/src/state/veloce_controller.dart';
 import 'package:veloce_mobile/src/theme/veloce_themes.dart';
@@ -184,7 +185,96 @@ class RecordingPlatformService extends VelocePlatformService {
   }
 }
 
+class AppTransferPlatformService extends RecordingPlatformService {
+  final exportReady = Completer<void>();
+  final installRequests = <({String source, bool isBundle})>[];
+
+  @override
+  bool get supportsAppTransfers => true;
+
+  @override
+  Future<List<InstalledApp>> listInstalledApps() async => const [
+        InstalledApp(packageName: 'dev.example', label: 'Example App'),
+      ];
+
+  @override
+  Future<String> prepareApp(String packageName) async =>
+      '/cache/apps/$packageName.apk';
+
+  @override
+  Future<void> installApp(String source, {required bool isBundle}) async {
+    installRequests.add((source: source, isBundle: isBundle));
+  }
+
+  @override
+  Future<List<ExportedFileEntry>> exportToPublicDownloadsWithUris(
+    List<String> sourcePaths, {
+    String? customTreeUri,
+    String? customDisplayPath,
+    String? stagingRoot,
+  }) async {
+    await exportReady.future;
+    return super.exportToPublicDownloadsWithUris(
+      sourcePaths,
+      customTreeUri: customTreeUri,
+      customDisplayPath: customDisplayPath,
+      stagingRoot: stagingRoot,
+    );
+  }
+}
+
 void main() {
+  testWidgets('Select Apps adds the chosen Android app to the send queue', (tester) async {
+    final controller = VeloceController(
+      bridge: FakeRustBridge(),
+      platformService: AppTransferPlatformService(),
+      enableWakelock: false,
+    );
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: SendTab(controller: controller))));
+
+    await tester.tap(find.text('Select Apps'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Example App'));
+    await tester.pumpAndSettle();
+
+    expect(controller.selectedPaths, ['/cache/apps/dev.example.apk']);
+  });
+
+  test('App install waits for export and opens the matching package URI on request', () async {
+    final platform = AppTransferPlatformService();
+    final controller = VeloceController(
+      bridge: FakeRustBridge(),
+      platformService: platform,
+      enableWakelock: false,
+    );
+    addTearDown(controller.dispose);
+    controller.handleEngineEvent(const AppEventTransferCompleted(
+      transferId: 'app-transfer',
+      direction: 'receive',
+      totalBytes: 256,
+      totalChunks: 1,
+      elapsedMs: 10,
+      averageSpeedBytesPerSec: 25600,
+      outputPaths: ['/private/photo.jpg', '/private/app.APKS', '/private/other.apk'],
+    ));
+
+    expect(controller.canInstallTransferApp('app-transfer'), isFalse);
+    await controller.installTransferApp('app-transfer', 1);
+    platform.exportReady.complete();
+    await Future<void>.delayed(Duration.zero);
+    expect(platform.installRequests, isEmpty);
+
+    await controller.installTransferApp('app-transfer', 0);
+    await controller.installTransferApp('app-transfer', 1);
+    await controller.installTransferApp('app-transfer', 2);
+
+    expect(platform.installRequests, [
+      (source: 'content://veloce.test/app.APKS', isBundle: true),
+      (source: 'content://veloce.test/other.apk', isBundle: false),
+    ]);
+  });
+
   test('formatters produce human-readable byte, speed, ETA, and elapsed duration strings', () {
     expect(formatBytes(0), '0 B');
     expect(formatBytes(1024 * 1024), '1.00 MB');

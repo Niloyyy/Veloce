@@ -33,10 +33,19 @@ import java.util.concurrent.TimeUnit
 class MainActivity : FlutterActivity() {
     private val channelName = "dev.veloce.p2p/platform"
     private val requestCodePickFolder = 4091
+    private val requestCodeAllowInstall = 4092
     private var multicastLock: WifiManager.MulticastLock? = null
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingFolderResult: MethodChannel.Result? = null
+    private val appPackages by lazy { AppPackages(applicationContext) }
+    private var pendingAppInstall: AppInstallRequest? = null
+
+    private data class AppInstallRequest(
+        val source: String,
+        val isBundle: Boolean,
+        val result: MethodChannel.Result,
+    )
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -117,6 +126,15 @@ class MainActivity : FlutterActivity() {
                         val displayName = call.argument<String>("displayName")
                         result.success(openExportedFile(uriStr, displayName))
                     }
+                    "listInstalledApps" -> runAppPackageTask(result) { appPackages.listInstalledApps() }
+                    "prepareApp" -> runAppPackageTask(result) {
+                        appPackages.prepareApp(requireNotNull(call.argument<String>("packageName")))
+                    }
+                    "installApp" -> {
+                        val source = call.argument<String>("source").orEmpty()
+                        val isBundle = call.argument<Boolean>("isBundle") == true
+                        requestAppInstall(AppInstallRequest(source, isBundle, result))
+                    }
                     "openFolder" -> {
                         val treeUri = call.argument<String>("treeUri")
                         result.success(openDestinationFolder(treeUri))
@@ -128,6 +146,56 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    private fun runAppPackageTask(result: MethodChannel.Result, task: () -> Any) {
+        ioExecutor.execute {
+            try {
+                val value = task()
+                mainHandler.post { result.success(value) }
+            } catch (error: Exception) {
+                mainHandler.post { result.error("app_package", error.localizedMessage, null) }
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun requestAppInstall(request: AppInstallRequest) {
+        if (pendingAppInstall != null) {
+            request.result.error("app_install", "An app install is already in progress.", null)
+            return
+        }
+        pendingAppInstall = request
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                !packageManager.canRequestPackageInstalls()
+            ) {
+                startActivityForResult(
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.fromParts("package", packageName, null)),
+                    requestCodeAllowInstall,
+                )
+            } else {
+                installPendingApp(request)
+            }
+        } catch (_: Exception) {
+            pendingAppInstall = null
+            request.result.error("app_install", "Could not open Android's app install settings.", null)
+        }
+    }
+
+    private fun installPendingApp(request: AppInstallRequest) {
+        ioExecutor.execute {
+            val committed = runCatching { appPackages.install(request.source, request.isBundle) }
+            mainHandler.post {
+                if (pendingAppInstall === request) {
+                    pendingAppInstall = null
+                    committed.fold(
+                        onSuccess = { request.result.success(null) },
+                        onFailure = { request.result.error("app_install", it.localizedMessage, null) },
+                    )
+                }
+            }
+        }
     }
 
     private fun resolveDeviceModelName(): String {
@@ -247,6 +315,16 @@ class MainActivity : FlutterActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == requestCodeAllowInstall) {
+            val request = pendingAppInstall ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {
+                installPendingApp(request)
+            } else {
+                pendingAppInstall = null
+                request.result.error("app_install", "Allow installs from Veloce in Android settings to continue.", null)
+            }
+            return
+        }
         if (requestCode == requestCodePickFolder) {
             val callback = pendingFolderResult
             pendingFolderResult = null
@@ -868,6 +946,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        pendingAppInstall?.result?.error("app_install", "App install was interrupted. Try again from Transfers.", null)
+        pendingAppInstall = null
         releaseMulticastLock()
         ioExecutor.shutdown()
         super.onDestroy()

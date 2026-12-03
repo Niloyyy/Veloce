@@ -7,6 +7,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../models/veloce_models.dart';
+import '../services/platform_service.dart';
 import '../state/veloce_controller.dart';
 import '../utils/formatters.dart';
 
@@ -27,6 +28,7 @@ class SendTab extends StatefulWidget {
 class _SendTabState extends State<SendTab> {
   final TextEditingController _quickTextController = TextEditingController();
   bool _textExpanded = false;
+  bool _pickingApp = false;
 
   @override
   void dispose() {
@@ -76,6 +78,41 @@ class _SendTabState extends State<SendTab> {
     final paths = await _pickPaths(type: type);
     if (paths.isEmpty) return;
     widget.controller.addSelectedPaths(paths);
+  }
+
+  Future<void> _stageInstalledApp() async {
+    final controller = widget.controller;
+    setState(() => _pickingApp = true);
+    try {
+      final apps = await controller.listInstalledApps();
+      if (!mounted) return;
+      if (apps.isEmpty) {
+        controller.reportError('No shareable installed apps found.');
+        return;
+      }
+      final selected = await showModalBottomSheet<InstalledApp>(
+        context: context,
+        showDragHandle: true,
+        useSafeArea: true,
+        builder: (sheetContext) => ListView.builder(
+          itemCount: apps.length,
+          itemBuilder: (context, index) {
+            final app = apps[index];
+            return ListTile(
+              leading: const Icon(Icons.android_rounded),
+              title: Text(app.label),
+              subtitle: Text(app.packageName),
+              onTap: () => Navigator.pop(sheetContext, app),
+            );
+          },
+        ),
+      );
+      if (selected != null && mounted) await controller.stageApp(selected);
+    } catch (error) {
+      if (mounted) controller.reportError(error);
+    } finally {
+      if (mounted) setState(() => _pickingApp = false);
+    }
   }
 
   Future<void> _generateGlobalCode() async {
@@ -304,6 +341,15 @@ class _SendTabState extends State<SendTab> {
                   ),
           ),
         ),
+        if (ctrl.supportsAppTransfers)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton.icon(
+              onPressed: ctrl.busy || _pickingApp ? null : _stageInstalledApp,
+              icon: const Icon(Icons.android_rounded, size: 18),
+              label: Text(_pickingApp && ctrl.busy ? 'Preparing app…' : 'Select Apps'),
+            ),
+          ),
         const SizedBox(height: 14),
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,

@@ -8,6 +8,29 @@ class TransfersTab extends StatelessWidget {
 
   final VeloceController controller;
 
+  Future<void> _pickAppToInstall(
+    BuildContext context,
+    TransferItem item,
+    List<int> appIndexes,
+  ) async {
+    final index = appIndexes.length == 1
+        ? appIndexes.single
+        : await showDialog<int>(
+            context: context,
+            builder: (dialogContext) => SimpleDialog(
+              title: const Text('Install App'),
+              children: [
+                for (final index in appIndexes)
+                  SimpleDialogOption(
+                    onPressed: () => Navigator.pop(dialogContext, index),
+                    child: Text(item.outputPaths[index].split('/').last),
+                  ),
+              ],
+            ),
+          );
+    if (index != null) await controller.installTransferApp(item.transferId, index);
+  }
+
   @override
   Widget build(BuildContext context) {
     final items = controller.transfers;
@@ -67,6 +90,16 @@ class TransfersTab extends StatelessWidget {
             itemCount: items.length,
             itemBuilder: (context, idx) {
               final item = items[idx];
+              final appIndexes = <int>[];
+              var openIndex = item.outputPaths.isEmpty ? -1 : 0;
+              if (controller.supportsAppTransfers &&
+                  item.direction == 'receive' &&
+                  item.status == TransferStatus.completed) {
+                for (var i = 0; i < item.outputPaths.length; i++) {
+                  if (isAndroidAppPackage(item.outputPaths[i])) appIndexes.add(i);
+                }
+                openIndex = item.outputPaths.indexWhere((path) => !isAndroidAppPackage(path));
+              }
               final card = TransferCard(
                 item: item,
                 onPause: () => controller.pauseTransfer(item.transferId),
@@ -74,7 +107,13 @@ class TransfersTab extends StatelessWidget {
                 onCancel: () => controller.cancelTransfer(item.transferId),
                 onRemove: () => controller.removeTransfer(item.transferId),
                 onRetry: () => controller.resumeTransfer(item.transferId),
-                onOpenFile: () => controller.openTransferFile(item),
+                onOpenFile: openIndex < 0
+                    ? null
+                    : () => controller.openTransferFile(item, fileIndex: openIndex),
+                showInstallApp: appIndexes.isNotEmpty,
+                onInstallApp: appIndexes.isNotEmpty && controller.canInstallTransferApp(item.transferId)
+                    ? () => _pickAppToInstall(context, item, appIndexes)
+                    : null,
                 onOpenFolder: controller.openSaveFolder,
                 onOpenUrl: controller.openExternalUrl,
               );

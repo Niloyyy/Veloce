@@ -5,6 +5,13 @@ import 'package:flutter/services.dart';
 
 import '../utils/device_name.dart';
 
+class InstalledApp {
+  const InstalledApp({required this.packageName, required this.label});
+
+  final String packageName;
+  final String label;
+}
+
 /// Selected custom destination folder returned by Android SAF (`content://...`) or OS folder picker.
 class PickedSaveFolder {
   const PickedSaveFolder({
@@ -34,6 +41,53 @@ class ExportedFileEntry {
 /// Safe no-op on iOS and test hosts.
 class VelocePlatformService {
   static const MethodChannel _channel = MethodChannel('dev.veloce.p2p/platform');
+
+  bool get supportsAppTransfers => Platform.isAndroid;
+
+  Future<List<InstalledApp>> listInstalledApps() async {
+    final entries = await _appPackageCall<List<dynamic>>(
+      'listInstalledApps',
+      'Could not list installed apps.',
+    );
+    return [
+      for (final entry in entries ?? const [])
+        InstalledApp(
+          packageName: entry['packageName'] as String,
+          label: entry['label'] as String,
+        ),
+    ]..sort((a, b) => a.label.toLowerCase().compareTo(b.label.toLowerCase()));
+  }
+
+  Future<String> prepareApp(String packageName) async {
+    return await _appPackageCall<String>(
+          'prepareApp',
+          'Could not prepare this app for transfer.',
+          {'packageName': packageName},
+        ) ??
+        (throw Exception('Could not prepare this app for transfer.'));
+  }
+
+  Future<void> installApp(String source, {required bool isBundle}) async {
+    await _appPackageCall<void>(
+      'installApp',
+      'Could not open the Android installer.',
+      {'source': source, 'isBundle': isBundle},
+    );
+  }
+
+  Future<T?> _appPackageCall<T>(
+    String method,
+    String fallbackMessage, [
+    Map<String, Object>? arguments,
+  ]) async {
+    try {
+      return await _channel.invokeMethod<T>(method, arguments);
+    } on PlatformException catch (error) {
+      throw Exception(error.message ?? fallbackMessage);
+    } on MissingPluginException {
+      throw Exception(fallbackMessage);
+    }
+  }
 
   Future<void> acquireMulticastLock() async {
     try {

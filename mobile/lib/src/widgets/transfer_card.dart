@@ -16,6 +16,8 @@ class TransferCard extends StatelessWidget {
     required this.onRemove,
     this.onRetry,
     this.onOpenFile,
+    this.showInstallApp = false,
+    this.onInstallApp,
     this.onOpenFolder,
     this.onOpenUrl,
   });
@@ -27,6 +29,8 @@ class TransferCard extends StatelessWidget {
   final VoidCallback onRemove;
   final VoidCallback? onRetry;
   final VoidCallback? onOpenFile;
+  final bool showInstallApp;
+  final VoidCallback? onInstallApp;
   final VoidCallback? onOpenFolder;
   final ValueChanged<String>? onOpenUrl;
 
@@ -301,6 +305,15 @@ class TransferCard extends StatelessWidget {
                 spacing: 8,
                 runSpacing: 6,
                 children: [
+                  if (showInstallApp)
+                    FilledButton.tonalIcon(
+                      onPressed: onInstallApp,
+                      icon: const Icon(Icons.install_mobile_rounded, size: 15),
+                      label: const Text('Install App'),
+                      style: FilledButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                      ),
+                    ),
                   if (onOpenFile != null)
                     FilledButton.tonalIcon(
                       onPressed: onOpenFile,

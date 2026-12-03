@@ -52,6 +52,11 @@ class TrustedPeer {
 
 enum TransferStatus { active, paused, completed, failed, cancelled }
 
+bool isAndroidAppPackage(String path) {
+  final name = path.toLowerCase();
+  return name.endsWith('.apk') || name.endsWith('.apks');
+}
+
 class TransferItem {
   const TransferItem({
     required this.transferId,
@@ -301,6 +306,8 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
   String? _initError;
   String? _actionError;
   bool _busy = false;
+  bool _installingApp = false;
+  final Set<String> _exportingTransfers = {};
   final List<String> _selectedPaths = [];
   List<String> _lastWifiAddrs = const [];
   Timer? _wifiWatchTimer;
@@ -330,6 +337,7 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
   String? get initError => _initError;
   String? get actionError => _actionError;
   bool get busy => _busy;
+  bool get supportsAppTransfers => _platform.supportsAppTransfers;
   bool get isReady => _nodeInfo != null && _initError == null;
   List<AppPeer> get peers => _peers.values.toList(growable: false);
   List<TrustedPeer> get trustedPeers =>
@@ -885,12 +893,71 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  Future<void> openTransferFile(TransferItem item) async {
-    final candidateUri =
-        item.openUris.isNotEmpty ? item.openUris.first : (item.outputPaths.isNotEmpty ? item.outputPaths.first : '');
+  Future<List<InstalledApp>> listInstalledApps() =>
+      _platform.listInstalledApps();
+
+  Future<void> stageApp(InstalledApp app) async {
+    if (_busy) return;
+    _busy = true;
+    _actionError = null;
+    _safeNotifyListeners();
+    try {
+      final path = await _platform.prepareApp(app.packageName);
+      if (!_disposed) addSelectedPaths([path]);
+    } catch (error) {
+      _actionError = _humanizeError(error);
+    } finally {
+      _busy = false;
+      _safeNotifyListeners();
+    }
+  }
+
+  bool canInstallTransferApp(String transferId) =>
+      !_installingApp && !_exportingTransfers.contains(transferId);
+
+  Future<void> installTransferApp(String transferId, int fileIndex) async {
+    final item = _transfers[transferId];
+    if (!supportsAppTransfers ||
+        !canInstallTransferApp(transferId) ||
+        item == null ||
+        item.direction != 'receive' ||
+        item.status != TransferStatus.completed ||
+        fileIndex < 0 ||
+        fileIndex >= item.outputPaths.length) {
+      return;
+    }
+    final path = item.outputPaths[fileIndex];
+    if (!isAndroidAppPackage(path)) return;
+
+    _installingApp = true;
+    _actionError = null;
+    _safeNotifyListeners();
+    try {
+      await _platform.installApp(
+        _openUriFor(item, fileIndex),
+        isBundle: path.toLowerCase().endsWith('.apks'),
+      );
+    } catch (error) {
+      _actionError = _humanizeError(error);
+    } finally {
+      _installingApp = false;
+      _safeNotifyListeners();
+    }
+  }
+
+  String _openUriFor(TransferItem item, int index) {
+    if (index < item.openUris.length && item.openUris[index].isNotEmpty) {
+      return item.openUris[index];
+    }
+    return item.outputPaths[index];
+  }
+
+  Future<void> openTransferFile(TransferItem item, {int fileIndex = 0}) async {
+    if (fileIndex < 0 || fileIndex >= item.outputPaths.length) return;
+    final candidateUri = _openUriFor(item, fileIndex);
     if (candidateUri.isEmpty) return;
 
-    final displayName = item.outputPaths.isNotEmpty ? item.outputPaths.first : item.label;
+    final displayName = item.outputPaths[fileIndex];
     if (candidateUri.startsWith('content://')) {
       final opened = await _platform.openFile(
         uri: candidateUri,
@@ -1343,25 +1410,30 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
     String transferId,
     List<String> outputPaths,
   ) async {
+    _exportingTransfers.add(transferId);
     final treeUri = _settings.customSaveUri.startsWith('content://')
         ? _settings.customSaveUri.trim()
         : null;
     final displayPath =
         _settings.customSaveLabel.trim().isNotEmpty ? _settings.customSaveLabel.trim() : null;
-    final exported = await _platform.exportToPublicDownloadsWithUris(
-      outputPaths,
-      customTreeUri: treeUri,
-      customDisplayPath: displayPath,
-      stagingRoot: _nodeInfo?.defaultDownloadDir,
-    );
-    if (_disposed) return;
-    final current = _transfers[transferId];
-    if (current != null && exported.isNotEmpty) {
-      _transfers[transferId] = current.copyWith(
-        outputPaths: exported.map((e) => e.displayPath).toList(growable: false),
-        openUris: exported.map((e) => e.openUri).toList(growable: false),
+    try {
+      final exported = await _platform.exportToPublicDownloadsWithUris(
+        outputPaths,
+        customTreeUri: treeUri,
+        customDisplayPath: displayPath,
+        stagingRoot: _nodeInfo?.defaultDownloadDir,
       );
-      await _persistHistory();
+      if (_disposed) return;
+      final current = _transfers[transferId];
+      if (current != null && exported.isNotEmpty) {
+        _transfers[transferId] = current.copyWith(
+          outputPaths: exported.map((e) => e.displayPath).toList(growable: false),
+          openUris: exported.map((e) => e.openUri).toList(growable: false),
+        );
+        unawaited(_persistHistory());
+      }
+    } finally {
+      _exportingTransfers.remove(transferId);
       _safeNotifyListeners();
     }
   }
