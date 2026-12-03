@@ -1228,7 +1228,16 @@ impl VeloceEndpoint {
             };
             match decision {
                 IncomingOfferDecision::Accept { output_dir } => {
-                    streaming::receive(&conn, offer, output_dir, tx, rx, &self.progress_tx, pause, cancel).await
+                    streaming::receive(
+                        &conn,
+                        offer,
+                        output_dir,
+                        (tx, rx),
+                        &self.progress_tx,
+                        pause,
+                        cancel,
+                    )
+                    .await
                 }
                 IncomingOfferDecision::Reject { reason } => {
                     write_frame(&mut tx, &ControlMessage::Reject { reason: reason.clone() }, MAX_CONTROL_FRAME_SIZE).await?;
