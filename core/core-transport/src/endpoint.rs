@@ -546,8 +546,9 @@ impl VeloceEndpoint {
     }
 
     /// Joins a global session using a pre-registered `CancellationToken`, automatically
-    /// reconnecting and resuming missing chunks if a transient network/packet drop interrupts
-    /// an in-progress transfer.
+    /// reconnecting with capped exponential backoff (and instant mDNS wake-up on LAN
+    /// rediscovery) to resume missing chunks if a transient network drop interrupts an
+    /// in-progress transfer.
     pub async fn join_session_with_cancel(
         &self,
         ticket: &SessionTicket,
@@ -557,10 +558,35 @@ impl VeloceEndpoint {
     ) -> Result<TransferSummary> {
         let root_prefix = hex::encode(&ticket.merkle_root[..8]);
         let state_path = output_dir.join(format!(".veloce-resume-{root_prefix}.state"));
-        let retry_delays_ms = [250u64, 600, 1200];
+        let retry_delays_ms = [300u64, 700, 1500, 3000, 5000, 8000, 10_000, 10_000, 10_000];
         let mut attempt = 0usize;
+        let mut disc_rx = self.subscribe_discovery();
+
+        struct CancelRegistrationGuard<'a> {
+            cancellations: &'a Mutex<HashMap<String, CancellationToken>>,
+            transfer_id: String,
+        }
+        impl Drop for CancelRegistrationGuard<'_> {
+            fn drop(&mut self) {
+                self.cancellations
+                    .lock()
+                    .expect("cancellations lock poisoned")
+                    .remove(&self.transfer_id);
+            }
+        }
+        let _cancel_guard = CancelRegistrationGuard {
+            cancellations: &self.active_cancellations,
+            transfer_id: root_prefix.clone(),
+        };
 
         loop {
+            // Re-register the outer cancellation token before every attempt so Pause/Cancel
+            // remains effective even after an inner `pull_over_connection` cleanup.
+            self.active_cancellations
+                .lock()
+                .expect("cancellations lock poisoned")
+                .insert(root_prefix.clone(), cancel.clone());
+
             match self
                 .join_session_once(ticket, output_dir.clone(), parallel_streams, cancel.clone())
                 .await
@@ -589,12 +615,25 @@ impl VeloceEndpoint {
                     tracing::warn!(
                         transfer_id = %root_prefix,
                         attempt,
+                        backoff_ms = backoff.as_millis() as u64,
                         error = %err,
-                        "Transient transfer interruption detected; reconnecting to resume missing chunks"
+                        "Transient transfer interruption detected; waiting to auto-resume missing chunks"
                     );
+                    // Ensure pause/cancel can interrupt the backoff sleep immediately.
+                    self.active_cancellations
+                        .lock()
+                        .expect("cancellations lock poisoned")
+                        .insert(root_prefix.clone(), cancel.clone());
                     tokio::select! {
                         _ = cancel.cancelled() => {
                             return Err(TransportError::Cancelled("transfer cancelled".into()));
+                        }
+                        _ = wait_for_peer_rediscovery(&mut disc_rx, ticket.node_id) => {
+                            tracing::info!(
+                                transfer_id = %root_prefix,
+                                peer = %ticket.node_id.short_id(),
+                                "Peer rediscovered on LAN; auto-resuming immediately"
+                            );
                         }
                         _ = tokio::time::sleep(backoff) => {}
                     }
@@ -690,13 +729,24 @@ impl VeloceEndpoint {
                     });
                 }
 
-                while let Some(joined) = racers.join_next().await {
-                    if cancel.is_cancelled() {
-                        racers.abort_all();
-                        return Err(TransportError::Cancelled("transfer cancelled".into()));
-                    }
+                loop {
+                    let joined = tokio::select! {
+                        _ = cancel.cancelled() => {
+                            racers.abort_all();
+                            return Err(TransportError::Cancelled("transfer cancelled".into()));
+                        }
+                        next = racers.join_next() => {
+                            let Some(res) = next else { break };
+                            res
+                        }
+                    };
                     if let Ok(Ok((addr, conn))) = joined {
                         racers.abort_all();
+                        while let Some(extra) = racers.try_join_next() {
+                            if let Ok(Ok((_, losing_conn))) = extra {
+                                losing_conn.close(0u32.into(), b"superseded");
+                            }
+                        }
                         let conn_type = classify_socket_addr(addr);
                         let _ = self.conn_changed_tx.send(TransferConnectionChanged {
                             transfer_id: transfer_id.clone(),
@@ -730,25 +780,30 @@ impl VeloceEndpoint {
             if cancel.is_cancelled() {
                 return Err(TransportError::Cancelled("transfer cancelled".into()));
             }
-            match self
-                .nat
-                .resolve_peer_via_relay(
+            let plan_res = tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Err(TransportError::Cancelled("transfer cancelled".into()));
+                }
+                res = self.nat.resolve_peer_via_relay(
                     ticket.node_id,
                     relay_addr,
                     &direct_candidates,
                     Duration::from_millis(800),
-                )
-                .await
-            {
+                ) => res,
+            };
+            match plan_res {
                 Ok(plan) => {
-                    match self
-                        .connect_verified_with_timeout(
+                    let conn_res = tokio::select! {
+                        _ = cancel.cancelled() => {
+                            return Err(TransportError::Cancelled("transfer cancelled".into()));
+                        }
+                        res = self.connect_verified_with_timeout(
                             plan.dial_addr,
                             Some(ticket.node_id),
                             Duration::from_secs(10),
-                        )
-                        .await
-                    {
+                        ) => res,
+                    };
+                    match conn_res {
                         Ok(conn) => {
                             let _ = self.conn_changed_tx.send(TransferConnectionChanged {
                                 transfer_id: transfer_id.clone(),
@@ -1781,6 +1836,28 @@ impl VeloceEndpoint {
         }
 
         Ok(())
+    }
+}
+
+/// Waits until mDNS discovery reports `target_peer` back on the local network.
+/// Resolves never if discovery is disabled or closed, allowing `tokio::select!` to fall back to backoff.
+async fn wait_for_peer_rediscovery(
+    disc_rx: &mut Option<broadcast::Receiver<DiscoveryEvent>>,
+    target_peer: NodeId,
+) {
+    let Some(rx) = disc_rx.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        match rx.recv().await {
+            Ok(DiscoveryEvent::PeerDiscovered(peer)) if peer.node_id == target_peer => return,
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => {
+                std::future::pending::<()>().await;
+                return;
+            }
+        }
     }
 }
 

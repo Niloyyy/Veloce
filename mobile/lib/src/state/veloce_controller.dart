@@ -312,6 +312,13 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
   final Set<String> _exportingTransfers = {};
   final List<String> _selectedPaths = [];
   final Map<String, String> _documentNames = {};
+  final Map<String, String> _joinTickets = {};
+  final Set<String> _autoResumeReceives = {};
+  final Map<String, ({List<String> paths, String peerNodeId, int attempts})> _activeLanSends = {};
+  final Map<String, ({List<String> paths, String peerNodeId, int attempts})> _autoResumeLanSends =
+      {};
+  int _sharedRevision = 0;
+  String? _sharedDraftText;
   List<String> _lastWifiAddrs = const [];
   Timer? _wifiWatchTimer;
   bool _pollingWifi = false;
@@ -342,6 +349,8 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
   bool get busy => _busy;
   bool get supportsAppTransfers => _platform.supportsAppTransfers;
   bool get supportsDocumentStreaming => _platform.supportsDocumentStreaming;
+  int get sharedRevision => _sharedRevision;
+  String? get sharedDraftText => _sharedDraftText;
   bool get isReady => _nodeInfo != null && _initError == null;
   List<AppPeer> get peers => _peers.values.toList(growable: false);
   List<TrustedPeer> get trustedPeers =>
@@ -390,9 +399,39 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> initialize() async {
     WidgetsBinding.instance.addObserver(this);
+    _platform.setSharedContentHandler(applySharedContent);
     await _loadSettingsAndHistory();
     await _startEngine();
+    final shared = await _platform.consumePendingSharedContent();
+    if (shared != null && !_disposed) {
+      applySharedContent(shared);
+    }
     _startWifiChangeWatcher();
+  }
+
+  /// Applies files, media, or text received from the OS Share Sheet ("Share with Veloce").
+  void applySharedContent(SharedIncomingContent content) {
+    if (_disposed || content.isEmpty) return;
+    if (content.documents.isNotEmpty) {
+      final uris = <String>[];
+      for (final doc in content.documents) {
+        _documentNames[doc.uri] = doc.name;
+        uris.add(doc.uri);
+      }
+      addSelectedPaths(uris);
+    }
+    final text = content.text?.trim();
+    if (text != null && text.isNotEmpty) {
+      _sharedDraftText = text;
+    }
+    _sharedRevision++;
+    _safeNotifyListeners();
+  }
+
+  String? takeSharedDraftText() {
+    final text = _sharedDraftText;
+    _sharedDraftText = null;
+    return text;
   }
 
   void _startWifiChangeWatcher() {
@@ -421,6 +460,11 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
       }
       if (!_busy && activeTransferCount == 0 && _activeSession == null) {
         await _startEngine();
+        if (current.isNotEmpty) {
+          unawaited(_tryAutoResumeInterrupted(engineRestarted: true));
+        }
+      } else if (current.isNotEmpty && prev.isEmpty) {
+        unawaited(_tryAutoResumeInterrupted());
       }
     } catch (_) {
       // Ignore transient platform channel errors.
@@ -807,7 +851,11 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
 
   void toggleTheme() => cycleTheme();
 
-  Future<bool> startSession(List<String> paths, {String? targetPeerNodeId}) async {
+  Future<bool> startSession(
+    List<String> paths, {
+    String? targetPeerNodeId,
+    int autoRetryAttempts = 0,
+  }) async {
     if (paths.isEmpty) return false;
     _busy = true;
     _actionError = null;
@@ -854,6 +902,11 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
           speedBytesPerSec: 0,
           etaSeconds: 0,
           connectionType: 'LAN',
+        );
+        _activeLanSends[res.transferId] = (
+          paths: List<String>.from(paths),
+          peerNodeId: targetPeerNodeId,
+          attempts: autoRetryAttempts,
         );
         await _syncActiveTransferGuards();
       }
@@ -1064,6 +1117,8 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
         outputDir: _activeReceiveOutputDir(),
         parallelStreams: null,
       );
+      _joinTickets[res.transferId] = ticketCode;
+      _autoResumeReceives.remove(res.transferId);
       _transfers[res.transferId] = TransferItem(
         transferId: res.transferId,
         label: '${res.fileCount} item(s) via Ticket',
@@ -1141,6 +1196,8 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void pauseTransfer(String transferId) {
+    _autoResumeReceives.remove(transferId);
+    _autoResumeLanSends.remove(transferId);
     try {
       _bridge.pauseTransfer(transferId: transferId);
     } catch (err) {
@@ -1171,6 +1228,10 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void cancelTransfer(String transferId) {
+    _autoResumeReceives.remove(transferId);
+    _joinTickets.remove(transferId);
+    _activeLanSends.remove(transferId);
+    _autoResumeLanSends.remove(transferId);
     try {
       _bridge.cancelTransfer(transferId: transferId);
     } catch (_) {}
@@ -1192,6 +1253,10 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
 
   /// Removes a single transfer entry from history (cancelling first if still active/paused).
   void removeTransfer(String transferId) {
+    _autoResumeReceives.remove(transferId);
+    _joinTickets.remove(transferId);
+    _activeLanSends.remove(transferId);
+    _autoResumeLanSends.remove(transferId);
     final existing = _transfers.remove(transferId);
     if (existing == null) return;
     if (!existing.isTerminal) {
@@ -1209,9 +1274,80 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
 
   /// Clears all completed, failed, and cancelled transfers from history while keeping active ones.
   void clearCompletedTransfers() {
+    final removedIds = _transfers.entries
+        .where((e) => e.value.isTerminal)
+        .map((e) => e.key)
+        .toList(growable: false);
+    for (final id in removedIds) {
+      _autoResumeReceives.remove(id);
+      _joinTickets.remove(id);
+      _activeLanSends.remove(id);
+      _autoResumeLanSends.remove(id);
+    }
     _transfers.removeWhere((_, item) => item.isTerminal);
     unawaited(_persistHistory());
     notifyListeners();
+  }
+
+  static bool _isTransientNetworkError(String raw) {
+    final lower = raw.toLowerCase();
+    if (lower.contains('cancel') ||
+        lower.contains('reject') ||
+        lower.contains('declin') ||
+        lower.contains('checksum') ||
+        lower.contains('merkle') ||
+        lower.contains('mismatch') ||
+        lower.contains('exceeded')) {
+      return false;
+    }
+    return lower.contains('disconnect') ||
+        lower.contains('connection') ||
+        lower.contains('timeout') ||
+        lower.contains('timed out') ||
+        lower.contains('reset') ||
+        lower.contains('unreachable') ||
+        lower.contains('broken pipe') ||
+        lower.contains('network') ||
+        lower.contains('eof') ||
+        lower.contains('incomplete chunk') ||
+        lower.contains('nat traversal') ||
+        lower.contains('could not reach peer');
+  }
+
+  Future<void> _tryAutoResumeInterrupted({
+    String? rediscoveredPeerNodeId,
+    bool engineRestarted = false,
+  }) async {
+    if (_disposed) return;
+
+    final pendingReceives = List<String>.from(_autoResumeReceives);
+    for (final tid in pendingReceives) {
+      if (_disposed) return;
+      _autoResumeReceives.remove(tid);
+      if (engineRestarted) {
+        final ticket = _joinTickets[tid];
+        if (ticket != null && ticket.isNotEmpty) {
+          await joinSession(ticket);
+        }
+      } else {
+        await resumeTransfer(tid);
+      }
+    }
+
+    if (rediscoveredPeerNodeId != null) {
+      final matching = _autoResumeLanSends.entries
+          .where((e) => e.value.peerNodeId == rediscoveredPeerNodeId)
+          .toList(growable: false);
+      for (final entry in matching) {
+        if (_disposed) return;
+        _autoResumeLanSends.remove(entry.key);
+        await startSession(
+          entry.value.paths,
+          targetPeerNodeId: entry.value.peerNodeId,
+          autoRetryAttempts: entry.value.attempts,
+        );
+      }
+    }
   }
 
   /// Auto-pauses active transfers when the OS suspends the app on platforms without a
@@ -1237,6 +1373,9 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
     switch (event) {
       case AppEventPeerDiscovered(:final peer):
         _peers[peer.nodeId] = peer;
+        if (_autoResumeReceives.isNotEmpty || _autoResumeLanSends.isNotEmpty) {
+          unawaited(_tryAutoResumeInterrupted(rediscoveredPeerNodeId: peer.nodeId));
+        }
       case AppEventPeerLost(:final nodeId):
         _peers.remove(nodeId);
       case AppEventIncomingOffer():
@@ -1353,6 +1492,10 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
           :final outputPaths,
         ):
         final existing = _transfers[transferId];
+        _autoResumeReceives.remove(transferId);
+        _joinTickets.remove(transferId);
+        _activeLanSends.remove(transferId);
+        _autoResumeLanSends.remove(transferId);
         _transfers[transferId] = TransferItem(
           transferId: transferId,
           label: existing?.label ??
@@ -1402,6 +1545,18 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
         }
         final isCancel = error.toLowerCase().contains('cancel');
         final humanized = _humanizeError(error);
+        final lanSend = _activeLanSends.remove(transferId);
+        if (!isCancel && _isTransientNetworkError(error)) {
+          if (direction == 'receive' && _joinTickets.containsKey(transferId)) {
+            _autoResumeReceives.add(transferId);
+          } else if (direction == 'send' && lanSend != null && lanSend.attempts < 2) {
+            _autoResumeLanSends[transferId] = (
+              paths: lanSend.paths,
+              peerNodeId: lanSend.peerNodeId,
+              attempts: lanSend.attempts + 1,
+            );
+          }
+        }
         _transfers[transferId] = (existing ??
                 TransferItem(
                   transferId: transferId,
@@ -1527,6 +1682,7 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
   void dispose() {
     _disposed = true;
     _wifiWatchTimer?.cancel();
+    _platform.setSharedContentHandler(null);
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_eventSub?.cancel());
     unawaited(_syncActiveTransferGuards());

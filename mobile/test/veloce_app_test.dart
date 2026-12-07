@@ -1034,6 +1034,111 @@ void main() {
     ));
     expect(iosCtrl.transfers.single.status, TransferStatus.paused);
   });
+
+  testWidgets('OS Share Sheet stages shared documents and pre-fills Quick Text on Send tab',
+      (tester) async {
+    final fake = FakeRustBridge();
+    final platform = _ShareSheetPlatformService();
+    final ctrl = VeloceController(
+      bridge: fake,
+      platformService: platform,
+      enableWakelock: false,
+    );
+    addTearDown(ctrl.dispose);
+
+    await tester.pumpWidget(VeloceMobileApp(controller: ctrl));
+    await tester.pumpAndSettle();
+
+    // Switch away from Send tab to verify incoming OS share brings user back to Send.
+    await tester.tap(find.text('Receive'));
+    await tester.pumpAndSettle();
+
+    ctrl.applySharedContent(const SharedIncomingContent(
+      documents: [
+        PickedSendDocument(uri: 'content://media/video-4k', name: 'vacation_4k.mp4'),
+      ],
+      text: 'https://veloce.dev/shared-link',
+    ));
+    await tester.pumpAndSettle();
+
+    expect(ctrl.selectedPaths, ['content://media/video-4k']);
+    expect(ctrl.selectedDocumentName('content://media/video-4k'), 'vacation_4k.mp4');
+    expect(find.text('vacation_4k.mp4'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('https://veloce.dev/shared-link'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('https://veloce.dev/shared-link'), findsOneWidget);
+  });
+
+  test('Auto-resume recovers transient network drops on peer rediscovery without overriding Pause',
+      () async {
+    final fake = FakeRustBridge();
+    final ctrl = VeloceController(bridge: fake, enableWakelock: false);
+    addTearDown(ctrl.dispose);
+
+    // 1. Start a global ticket receive and simulate a transient network failure.
+    expect(await ctrl.joinSession('veloce1testcode'), isTrue);
+    ctrl.handleEngineEvent(const AppEventTransferFailed(
+      transferId: 'tr2',
+      direction: 'receive',
+      error: 'QUIC connection error: connection lost',
+    ));
+    expect(fake.resumedIds, isEmpty);
+
+    // Peer reappears on LAN -> automatically resumes from saved checkpoint!
+    ctrl.handleEngineEvent(const AppEventPeerDiscovered(
+      peer: AppPeer(
+        nodeId: 'peer-1',
+        shortId: 'peer1',
+        deviceName: 'Desktop',
+        addresses: ['192.168.1.20:5555'],
+        port: 5555,
+      ),
+    ));
+    await Future<void>.delayed(Duration.zero);
+    expect(fake.resumedIds, ['tr2']);
+
+    // 2. Explicit user pause must NEVER be auto-resumed on subsequent peer discovery.
+    ctrl.pauseTransfer('tr2');
+    ctrl.handleEngineEvent(const AppEventPeerDiscovered(
+      peer: AppPeer(
+        nodeId: 'peer-1',
+        shortId: 'peer1',
+        deviceName: 'Desktop',
+        addresses: ['192.168.1.20:5555'],
+        port: 5555,
+      ),
+    ));
+    await Future<void>.delayed(Duration.zero);
+    expect(fake.resumedIds, ['tr2']);
+
+    // 3. Transient LAN send drop auto-retries when target peer returns (capped at max 2).
+    expect(await ctrl.startSession(['/tmp/movie.mp4'], targetPeerNodeId: 'peer-1'), isTrue);
+    fake.lastSentPaths = null;
+    ctrl.handleEngineEvent(const AppEventTransferFailed(
+      transferId: 'tr1',
+      direction: 'send',
+      error: 'receiver disconnected',
+    ));
+    ctrl.handleEngineEvent(const AppEventPeerDiscovered(
+      peer: AppPeer(
+        nodeId: 'peer-1',
+        shortId: 'peer1',
+        deviceName: 'Desktop',
+        addresses: ['192.168.1.20:5555'],
+        port: 5555,
+      ),
+    ));
+    await Future<void>.delayed(Duration.zero);
+    expect(fake.lastSentPaths, ['/tmp/movie.mp4']);
+  });
+}
+
+class _ShareSheetPlatformService extends RecordingPlatformService {
+  @override
+  bool get supportsDocumentStreaming => true;
 }
 
 class _BackgroundPlatformService extends RecordingPlatformService {

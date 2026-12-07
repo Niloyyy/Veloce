@@ -15,6 +15,7 @@ interface ReceiveViewProps {
   deviceName?: string;
   outputDir: string;
   busy: boolean;
+  incomingTicketDraft?: { id: number; ticketCode: string } | null;
   onChangeOutputDir: () => void;
   onJoinSession: (ticketCode: string) => Promise<boolean>;
 }
@@ -23,12 +24,19 @@ export const ReceiveView = memo(function ReceiveView({
   deviceName,
   outputDir,
   busy,
+  incomingTicketDraft,
   onChangeOutputDir,
   onJoinSession,
 }: ReceiveViewProps) {
   const [ticketInput, setTicketInput] = useState("");
   const [preview, setPreview] = useState<TicketPreview | null>(null);
   const [parseError, setParseError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (incomingTicketDraft && incomingTicketDraft.ticketCode.trim().length > 0) {
+      setTicketInput(incomingTicketDraft.ticketCode.trim());
+    }
+  }, [incomingTicketDraft]);
 
   useEffect(() => {
     const trimmed = ticketInput.trim();

@@ -50,6 +50,16 @@ const veloceApi = {
     ipcRenderer.invoke("veloce:resumeTransfer", transferId),
   cancelTransfer: (transferId: string) =>
     ipcRenderer.invoke("veloce:cancelTransfer", transferId),
+  consumePendingShare: () => ipcRenderer.invoke("veloce:consumePendingShare"),
+  onSharedContent: (listener: (payload: unknown) => void) => {
+    const wrapped = (_ipcEvent: Electron.IpcRendererEvent, payload: unknown) => {
+      listener(payload);
+    };
+    ipcRenderer.on("veloce:shared", wrapped);
+    return () => {
+      ipcRenderer.removeListener("veloce:shared", wrapped);
+    };
+  },
   onEvent: (listener: (event: unknown) => void) => {
     const wrapped = (_ipcEvent: Electron.IpcRendererEvent, payload: unknown) => {
       listener(payload);

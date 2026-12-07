@@ -169,6 +169,12 @@ export interface TransferRecord {
   textContent?: string;
 }
 
+export interface SharedDesktopPayload {
+  paths: string[];
+  text?: string;
+  ticketCode?: string;
+}
+
 export interface VeloceBridgeApi {
   getStatus: () => Promise<EngineStatus>;
   getSettings: () => Promise<DesktopSettings>;
@@ -208,6 +214,8 @@ export interface VeloceBridgeApi {
   pauseTransfer: (transferId: string) => Promise<boolean>;
   resumeTransfer: (transferId: string) => Promise<boolean>;
   cancelTransfer: (transferId: string) => Promise<boolean>;
+  consumePendingShare?: () => Promise<SharedDesktopPayload | null>;
+  onSharedContent?: (listener: (payload: SharedDesktopPayload) => void) => () => void;
   onEvent: (listener: (event: EngineEvent) => void) => () => void;
 }
 

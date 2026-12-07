@@ -19,6 +19,18 @@ class PickedSendDocument {
   final String name;
 }
 
+class SharedIncomingContent {
+  const SharedIncomingContent({
+    this.documents = const [],
+    this.text,
+  });
+
+  final List<PickedSendDocument> documents;
+  final String? text;
+
+  bool get isEmpty => documents.isEmpty && (text == null || text!.trim().isEmpty);
+}
+
 /// Selected custom destination folder returned by Android SAF (`content://...`) or OS folder picker.
 class PickedSaveFolder {
   const PickedSaveFolder({
@@ -80,6 +92,55 @@ class VelocePlatformService {
       'Could not release selected files.',
       {'references': references},
     );
+  }
+
+  Future<SharedIncomingContent?> consumePendingSharedContent() async {
+    try {
+      final raw = await _channel.invokeMethod<dynamic>('consumePendingSharedContent');
+      return _parseSharedContent(raw);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  void setSharedContentHandler(void Function(SharedIncomingContent content)? handler) {
+    if (handler == null) {
+      _channel.setMethodCallHandler(null);
+      return;
+    }
+    _channel.setMethodCallHandler((call) async {
+      if (call.method == 'onSharedContent') {
+        final parsed = _parseSharedContent(call.arguments);
+        if (parsed != null && !parsed.isEmpty) {
+          handler(parsed);
+        }
+      }
+    });
+  }
+
+  SharedIncomingContent? _parseSharedContent(dynamic raw) {
+    if (raw is! Map) return null;
+    final rawDocs = raw['documents'];
+    final docs = <PickedSendDocument>[];
+    if (rawDocs is List) {
+      for (final entry in rawDocs) {
+        if (entry is Map) {
+          final uri = entry['uri']?.toString() ?? '';
+          final name = entry['name']?.toString() ?? 'file';
+          if (uri.isNotEmpty) {
+            docs.add(PickedSendDocument(uri: uri, name: name));
+          }
+        }
+      }
+    }
+    final rawText = raw['text']?.toString().trim();
+    final content = SharedIncomingContent(
+      documents: docs,
+      text: rawText != null && rawText.isNotEmpty ? rawText : null,
+    );
+    return content.isEmpty ? null : content;
   }
 
   Future<List<InstalledApp>> listInstalledApps() async {

@@ -3,6 +3,7 @@ package dev.veloce.p2p
 import android.content.ContentResolver
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 
@@ -19,6 +20,61 @@ internal class SendDocuments(private val resolver: ContentResolver) {
         return uris.distinct().map { uri ->
             mapOf("uri" to uri.toString(), "name" to displayName(uri))
         }
+    }
+
+    @Suppress("DEPRECATION")
+    fun describeShared(intent: Intent): Map<String, Any?>? {
+        val action = intent.action
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) {
+            return null
+        }
+        val uris = buildList {
+            if (action == Intent.ACTION_SEND) {
+                val single = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                }
+                single?.let { add(it) }
+            } else {
+                val multiple = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                }
+                multiple?.forEach { add(it) }
+            }
+            intent.clipData?.let { clip ->
+                for (index in 0 until clip.itemCount) {
+                    clip.getItemAt(index).uri?.let { add(it) }
+                }
+            }
+        }.distinct()
+
+        val documents = uris.map { uri ->
+            mapOf("uri" to uri.toString(), "name" to displayName(uri))
+        }
+        var sharedText = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)
+            ?.toString()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        if (sharedText == null && documents.isEmpty()) {
+            intent.clipData?.let { clip ->
+                if (clip.itemCount > 0) {
+                    sharedText = clip.getItemAt(0).text
+                        ?.toString()
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                }
+            }
+        }
+        if (documents.isEmpty() && sharedText == null) {
+            return null
+        }
+        return mapOf(
+            "documents" to documents,
+            "text" to sharedText,
+        )
     }
 
     fun open(uris: List<String>): List<String> {

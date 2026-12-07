@@ -26,12 +26,23 @@ extraResources:
   - from: build/icon.png
     to: icon.png
 
+protocols:
+  - name: Veloce Share Link
+    schemes:
+      - veloce
+
 linux:
   icon: build/icon.png
   category: Network
   synopsis: High-performance Local & Global P2P File Transfer (QUIC BBR + BLAKE3)
   maintainer: Veloce Contributors <maintainers@veloce.dev>
   artifactName: veloce-${version}-linux-${arch}.${ext}
+  desktop:
+    entry:
+      Name: Veloce
+      Comment: Send files and folders with Veloce P2P
+      MimeType: application/octet-stream;inode/directory;x-scheme-handler/veloce;
+      StartupWMClass: Veloce
   target:
     - target: AppImage
       arch:

@@ -11,6 +11,7 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.os.FileUtils
 import android.os.Handler
@@ -42,9 +43,13 @@ class MainActivity : FlutterActivity() {
         private const val KEY_INSTALL_IS_BUNDLE = "is_bundle"
         private const val KEY_INSTALL_TIMESTAMP = "timestamp_ms"
         private const val PENDING_INSTALL_TTL_MS = 2L * 60L * 1000L
+        private const val EXTRA_VELOCE_SHARE_CONSUMED = "dev.veloce.p2p.SHARE_CONSUMED"
     }
 
     private val channelName = "dev.veloce.p2p/platform"
+    private var platformChannel: MethodChannel? = null
+    private var pendingSharedContent: Map<String, Any?>? = null
+    private var dartListeningForShares = false
     private val requestCodePickFolder = 4091
     private val requestCodeAllowInstall = 4092
     private val requestCodeSendDocuments = 4093
@@ -64,11 +69,44 @@ class MainActivity : FlutterActivity() {
         val result: MethodChannel.Result,
     )
 
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        captureSharedIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureSharedIntent(intent)
+    }
+
+    private fun captureSharedIntent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+        if (intent.getBooleanExtra(EXTRA_VELOCE_SHARE_CONSUMED, false)) return
+        intent.putExtra(EXTRA_VELOCE_SHARE_CONSUMED, true)
+        val snapshot = Intent(intent)
+        documentExecutor.execute {
+            val payload = runCatching { sendDocuments.describeShared(snapshot) }.getOrNull()
+                ?: return@execute
+            mainHandler.post {
+                val channel = platformChannel
+                if (dartListeningForShares && channel != null) {
+                    channel.invokeMethod("onSharedContent", payload)
+                } else {
+                    pendingSharedContent = payload
+                }
+            }
+        }
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
-            .setMethodCallHandler { call, result ->
+        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+        platformChannel = channel
+        channel.setMethodCallHandler { call, result ->
                 when (call.method) {
                     "acquireMulticastLock" -> {
                         acquireMulticastLock()
@@ -150,6 +188,12 @@ class MainActivity : FlutterActivity() {
                     }
                     "releaseSendDocuments" -> runPlatformIo(result, documentExecutor) {
                         sendDocuments.release(call.argument<List<String>>("references").orEmpty())
+                    }
+                    "consumePendingSharedContent" -> {
+                        dartListeningForShares = true
+                        val payload = pendingSharedContent
+                        pendingSharedContent = null
+                        result.success(payload)
                     }
                     "prepareApp" -> runPlatformIo(result) {
                         appPackages.prepareApp(requireNotNull(call.argument<String>("packageName")))
@@ -1052,6 +1096,9 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        platformChannel?.setMethodCallHandler(null)
+        platformChannel = null
+        dartListeningForShares = false
         pendingSendDocuments?.success(emptyList<Any>())
         pendingSendDocuments = null
         pendingAppInstall?.result?.error("app_install", "App install was interrupted. Try again from Transfers.", null)

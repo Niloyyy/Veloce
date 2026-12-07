@@ -15,7 +15,7 @@ import {
   UploadCloud,
   X,
 } from "lucide-react";
-import { memo, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import type { PeerDto, StartSessionResult } from "../types/veloce";
 import { QrCodeCard } from "./QrCodeCard";
 
@@ -26,6 +26,7 @@ interface SendViewProps {
   activeSession: StartSessionResult | null;
   hasRelay: boolean;
   busy: boolean;
+  incomingTextDraft?: { id: number; text: string } | null;
   onAddPaths: (paths: string[]) => void;
   onRemovePath: (path: string) => void;
   onClearPaths: () => void;
@@ -53,6 +54,7 @@ export const SendView = memo(function SendView({
   activeSession,
   hasRelay,
   busy,
+  incomingTextDraft,
   onAddPaths,
   onRemovePath,
   onClearPaths,
@@ -64,6 +66,13 @@ export const SendView = memo(function SendView({
   const [quickText, setQuickText] = useState("");
   const [textOpen, setTextOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
+
+  useEffect(() => {
+    if (incomingTextDraft && incomingTextDraft.text.trim().length > 0) {
+      setQuickText(incomingTextDraft.text);
+      setTextOpen(true);
+    }
+  }, [incomingTextDraft]);
 
   const handleSelectFiles = async () => {
     const picked = (await window.veloce?.pickFiles()) ?? [];

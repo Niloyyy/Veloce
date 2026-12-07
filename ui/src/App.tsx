@@ -19,6 +19,7 @@ import type {
   EngineStatus,
   IncomingOfferEvent,
   PeerDto,
+  SharedDesktopPayload,
   StartSessionResult,
   ThemeId,
   TransferRecord,
@@ -37,6 +38,35 @@ const SettingsModal = lazy(() =>
 
 function isFinished(record: TransferRecord): boolean {
   return record.status === "completed" || record.status === "failed" || record.status === "cancelled";
+}
+
+function isTransientNetworkError(raw: string): boolean {
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes("cancel") ||
+    lower.includes("reject") ||
+    lower.includes("declin") ||
+    lower.includes("checksum") ||
+    lower.includes("merkle") ||
+    lower.includes("mismatch") ||
+    lower.includes("exceeded")
+  ) {
+    return false;
+  }
+  return (
+    lower.includes("disconnect") ||
+    lower.includes("connection") ||
+    lower.includes("timeout") ||
+    lower.includes("timed out") ||
+    lower.includes("reset") ||
+    lower.includes("unreachable") ||
+    lower.includes("broken pipe") ||
+    lower.includes("network") ||
+    lower.includes("eof") ||
+    lower.includes("incomplete chunk") ||
+    lower.includes("nat traversal") ||
+    lower.includes("could not reach peer")
+  );
 }
 
 function humanizeError(raw: unknown): string {
@@ -107,6 +137,13 @@ export function App() {
   const pendingOffer = pendingOffers[0];
   const [busy, setBusy] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [incomingTextDraft, setIncomingTextDraft] = useState<{ id: number; text: string } | null>(
+    null,
+  );
+  const [incomingTicketDraft, setIncomingTicketDraft] = useState<{
+    id: number;
+    ticketCode: string;
+  } | null>(null);
 
   const trustedPeersRef = useRef<TrustedPeer[]>(settings.trustedPeers);
   const outputDirRef = useRef<string>(outputDir);
@@ -116,6 +153,14 @@ export function App() {
   const progressRafRef = useRef<number | null>(null);
   const pendingOffersRef = useRef<IncomingOfferEvent[]>([]);
   const persistedHistoryRef = useRef<TransferRecord[]>([]);
+  const interruptedReceivesRef = useRef<Set<string>>(new Set());
+  const activeLanSendsRef = useRef<
+    Map<string, { paths: string[]; peerNodeId: string; attempts: number }>
+  >(new Map());
+  const interruptedLanSendsRef = useRef<
+    Map<string, { paths: string[]; peerNodeId: string; attempts: number }>
+  >(new Map());
+  const tryAutoResumeRef = useRef<(rediscoveredPeerNodeId?: string) => void>(() => {});
 
   useEffect(() => {
     pendingOffersRef.current = pendingOffers;
@@ -198,6 +243,12 @@ export function App() {
           const rest = prev.filter((p) => p.nodeId !== evt.peer.nodeId);
           return [...rest, evt.peer];
         });
+        if (
+          interruptedReceivesRef.current.size > 0 ||
+          interruptedLanSendsRef.current.size > 0
+        ) {
+          tryAutoResumeRef.current(evt.peer.nodeId);
+        }
         break;
       case "PeerLost":
         setPeers((prev) => prev.filter((p) => p.nodeId !== evt.nodeId));
@@ -317,6 +368,9 @@ export function App() {
         break;
       case "TransferCompleted": {
         pendingProgressRef.current.delete(evt.transferId);
+        interruptedReceivesRef.current.delete(evt.transferId);
+        activeLanSendsRef.current.delete(evt.transferId);
+        interruptedLanSendsRef.current.delete(evt.transferId);
         const isReceivedTextClip =
           evt.direction === "receive" &&
           evt.outputPaths.length === 1 &&
@@ -413,6 +467,19 @@ export function App() {
             return prev;
           }
           const isCancel = evt.error.toLowerCase().includes("cancel");
+          const lanSend = activeLanSendsRef.current.get(evt.transferId);
+          activeLanSendsRef.current.delete(evt.transferId);
+          if (!isCancel && isTransientNetworkError(evt.error)) {
+            if (evt.direction === "receive") {
+              interruptedReceivesRef.current.add(evt.transferId);
+            } else if (evt.direction === "send" && lanSend && lanSend.attempts < 2) {
+              interruptedLanSendsRef.current.set(evt.transferId, {
+                paths: lanSend.paths,
+                peerNodeId: lanSend.peerNodeId,
+                attempts: lanSend.attempts + 1,
+              });
+            }
+          }
           const friendly = humanizeError(evt.error);
           return {
             ...prev,
@@ -536,48 +603,56 @@ export function App() {
   }, [handleStopSharing]);
 
   const relayAddrs = settings.relayAddrs;
-  const handleStartSession = useCallback(async (paths: string[], targetPeerNodeId?: string) => {
-    if (paths.length === 0) return;
-    setBusy(true);
-    setBannerError(null);
-    try {
-      if (!targetPeerNodeId) await handleStopSharing();
-      const res = await window.veloce!.startSession({
-        paths,
-        targetPeerNodeId,
-        relayHints: relayAddrs.length > 0 ? relayAddrs : undefined,
-      });
-      if (!targetPeerNodeId) {
-        setActiveSession(res);
-      } else {
-        const label =
-          res.fileCount === 1
-            ? res.files[0]?.relativePath ?? "File"
-            : `${res.fileCount} files`;
-        setTransfers((prev) => ({
-          ...prev,
-          [res.transferId]: {
-            transferId: res.transferId,
-            label,
-            direction: "send",
-            status: "active",
-            bytesTransferred: 0,
-            totalBytes: res.totalSize,
-            chunksVerified: 0,
-            totalChunks: res.totalChunks,
-            speedBytesPerSec: 0,
-            speedHistory: [],
-            etaSeconds: 0,
-            connectionType: "LAN",
-          },
-        }));
+  const handleStartSession = useCallback(
+    async (paths: string[], targetPeerNodeId?: string, autoRetryAttempts = 0) => {
+      if (paths.length === 0) return;
+      setBusy(true);
+      setBannerError(null);
+      try {
+        if (!targetPeerNodeId) await handleStopSharing();
+        const res = await window.veloce!.startSession({
+          paths,
+          targetPeerNodeId,
+          relayHints: relayAddrs.length > 0 ? relayAddrs : undefined,
+        });
+        if (!targetPeerNodeId) {
+          setActiveSession(res);
+        } else {
+          activeLanSendsRef.current.set(res.transferId, {
+            paths: [...paths],
+            peerNodeId: targetPeerNodeId,
+            attempts: autoRetryAttempts,
+          });
+          const label =
+            res.fileCount === 1
+              ? res.files[0]?.relativePath ?? "File"
+              : `${res.fileCount} files`;
+          setTransfers((prev) => ({
+            ...prev,
+            [res.transferId]: {
+              transferId: res.transferId,
+              label,
+              direction: "send",
+              status: "active",
+              bytesTransferred: 0,
+              totalBytes: res.totalSize,
+              chunksVerified: 0,
+              totalChunks: res.totalChunks,
+              speedBytesPerSec: 0,
+              speedHistory: [],
+              etaSeconds: 0,
+              connectionType: "LAN",
+            },
+          }));
+        }
+      } catch (err) {
+        setBannerError(humanizeError(err));
+      } finally {
+        setBusy(false);
       }
-    } catch (err) {
-      setBannerError(humanizeError(err));
-    } finally {
-      setBusy(false);
-    }
-  }, [handleStopSharing, relayAddrs]);
+    },
+    [handleStopSharing, relayAddrs],
+  );
 
   const handleSendText = useCallback(async (text: string, targetPeerNodeId?: string) => {
     const trimmed = text.trim();
@@ -779,10 +854,13 @@ export function App() {
   };
 
   const handlePauseTransfer = useCallback(async (transferId: string) => {
+    interruptedReceivesRef.current.delete(transferId);
+    interruptedLanSendsRef.current.delete(transferId);
     await window.veloce?.pauseTransfer(transferId);
   }, []);
 
   const handleResumeTransfer = useCallback(async (transferId: string) => {
+    interruptedReceivesRef.current.delete(transferId);
     setBannerError(null);
     try {
       const ok = await window.veloce?.resumeTransfer(transferId);
@@ -802,6 +880,9 @@ export function App() {
   }, []);
 
   const handleCancelTransfer = useCallback(async (transferId: string) => {
+    interruptedReceivesRef.current.delete(transferId);
+    activeLanSendsRef.current.delete(transferId);
+    interruptedLanSendsRef.current.delete(transferId);
     await window.veloce?.cancelTransfer(transferId);
     setActiveSession((prev) => (prev?.transferId === transferId ? null : prev));
     setTransfers((prev) => {
@@ -820,6 +901,9 @@ export function App() {
   }, []);
 
   const handleRemoveTransfer = useCallback(async (transferId: string) => {
+    interruptedReceivesRef.current.delete(transferId);
+    activeLanSendsRef.current.delete(transferId);
+    interruptedLanSendsRef.current.delete(transferId);
     setTransfers((prev) => {
       if (!prev[transferId] || !isFinished(prev[transferId])) return prev;
       const next = { ...prev };
@@ -830,6 +914,8 @@ export function App() {
   }, []);
 
   const handleClearHistory = () => {
+    interruptedReceivesRef.current.clear();
+    interruptedLanSendsRef.current.clear();
     setTransfers((prev) => {
       const next: Record<string, TransferRecord> = {};
       for (const [id, tr] of Object.entries(prev)) {
@@ -840,6 +926,72 @@ export function App() {
       return next;
     });
   };
+
+  useEffect(() => {
+    tryAutoResumeRef.current = (rediscoveredPeerNodeId?: string) => {
+      const receiveIds = Array.from(interruptedReceivesRef.current);
+      for (const tid of receiveIds) {
+        interruptedReceivesRef.current.delete(tid);
+        void handleResumeTransfer(tid);
+      }
+      if (rediscoveredPeerNodeId) {
+        for (const [tid, entry] of Array.from(interruptedLanSendsRef.current.entries())) {
+          if (entry.peerNodeId === rediscoveredPeerNodeId) {
+            interruptedLanSendsRef.current.delete(tid);
+            void handleStartSession(entry.paths, entry.peerNodeId, entry.attempts);
+          }
+        }
+      }
+    };
+  }, [handleResumeTransfer, handleStartSession]);
+
+  useEffect(() => {
+    const onOnline = () => {
+      if (interruptedReceivesRef.current.size > 0) {
+        tryAutoResumeRef.current();
+      }
+    };
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, []);
+
+  const applySharedPayload = useCallback(
+    (payload: SharedDesktopPayload | null) => {
+      if (!payload) return;
+      if (payload.paths.length > 0) {
+        setTab("send");
+        setSelectedPaths((prev) => {
+          const merged = new Set(prev);
+          for (const p of payload.paths) {
+            if (p) merged.add(p);
+          }
+          return [...merged];
+        });
+        void handleStopSharing();
+      }
+      if (payload.text && payload.text.trim().length > 0) {
+        setTab("send");
+        setIncomingTextDraft({ id: Date.now(), text: payload.text.trim() });
+      }
+      if (payload.ticketCode && payload.ticketCode.trim().length > 0) {
+        setTab("receive");
+        setIncomingTicketDraft({ id: Date.now(), ticketCode: payload.ticketCode.trim() });
+      }
+    },
+    [handleStopSharing],
+  );
+
+  useEffect(() => {
+    const bridge = window.veloce;
+    if (!bridge) return;
+    const unsubscribe = bridge.onSharedContent?.(applySharedPayload);
+    void bridge.consumePendingShare?.().then((pending) => {
+      if (pending) applySharedPayload(pending);
+    });
+    return () => {
+      unsubscribe?.();
+    };
+  }, [applySharedPayload]);
 
   const transferList = Object.values(transfers).reverse();
   const activeCount = transferList.filter((tr) => tr.status === "active").length;
@@ -943,6 +1095,7 @@ export function App() {
               activeSession={activeSession}
               hasRelay={settings.relayAddrs.length > 0}
               busy={busy}
+              incomingTextDraft={incomingTextDraft}
               onAddPaths={handleAddSelectedPaths}
               onRemovePath={handleRemoveSelectedPath}
               onClearPaths={handleClearSelectedPaths}
@@ -956,6 +1109,7 @@ export function App() {
               deviceName={status?.nodeInfo?.deviceName}
               outputDir={outputDir}
               busy={busy}
+              incomingTicketDraft={incomingTicketDraft}
               onChangeOutputDir={handleChooseOutputDir}
               onJoinSession={handleJoinSession}
             />

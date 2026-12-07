@@ -31,7 +31,36 @@ class _SendTabState extends State<SendTab> {
   bool _pickingApp = false;
 
   @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_syncSharedDraftText);
+    _syncSharedDraftText();
+  }
+
+  @override
+  void didUpdateWidget(covariant SendTab oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_syncSharedDraftText);
+      widget.controller.addListener(_syncSharedDraftText);
+      _syncSharedDraftText();
+    }
+  }
+
+  void _syncSharedDraftText() {
+    final draft = widget.controller.takeSharedDraftText();
+    if (draft == null || draft.isEmpty) return;
+    _quickTextController.text = draft;
+    if (mounted) {
+      setState(() => _textExpanded = true);
+    } else {
+      _textExpanded = true;
+    }
+  }
+
+  @override
   void dispose() {
+    widget.controller.removeListener(_syncSharedDraftText);
     _quickTextController.dispose();
     super.dispose();
   }

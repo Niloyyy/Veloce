@@ -29,6 +29,7 @@ class _VeloceMobileAppState extends State<VeloceMobileApp> {
   late final VeloceController _controller;
   late final bool _ownsController;
   int _tabIndex = 0;
+  int _lastSharedRevision = 0;
   String? _shownOfferId;
 
   @override
@@ -43,6 +44,12 @@ class _VeloceMobileAppState extends State<VeloceMobileApp> {
   }
 
   void _onControllerChanged() {
+    if (_controller.sharedRevision != _lastSharedRevision) {
+      _lastSharedRevision = _controller.sharedRevision;
+      if (mounted && _tabIndex != 0) {
+        setState(() => _tabIndex = 0);
+      }
+    }
     final offer = _controller.pendingOffer;
     if (offer != null && offer.transferId != _shownOfferId && mounted) {
       _shownOfferId = offer.transferId;

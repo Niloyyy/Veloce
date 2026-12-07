@@ -7,7 +7,8 @@ use core_protocol::{ConnectionType, NodeId, SessionTicket, TransferProfile};
 use core_storage::ChunkSource;
 use core_transport::{
     DiscoveryEvent, EndpointOptions, EndpointSessionOutcome, IncomingOfferDecision, LocalPeer,
-    StreamFile, StreamInput, StreamOffer, TransferDirection, VeloceEndpoint, STREAM_CHUNK_SIZE,
+    StreamFile, StreamInput, StreamOffer, TransferDirection, TransportError, VeloceEndpoint,
+    STREAM_CHUNK_SIZE,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -216,6 +217,9 @@ struct ManagedTransfer {
     parallel_streams: usize,
     hosted: bool,
     paused: bool,
+    /// Set only after a transient network interruption so mDNS rediscovery of the sender
+    /// automatically resumes missing chunks without overriding explicit user Pause/Cancel.
+    auto_resume_peer: Option<NodeId>,
 }
 
 /// Core FFI engine orchestrating `VeloceEndpoint`, pending incoming LAN offers,
@@ -488,10 +492,16 @@ impl VeloceEngine {
             }
         });
 
-        // Forward mDNS peer discovery events.
+        let managed_transfers: Arc<Mutex<HashMap<String, ManagedTransfer>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        // Forward mDNS peer discovery events and automatically resume network-interrupted receives
+        // the moment their sender reappears on the LAN.
         if let Some(mut disc_rx) = endpoint.subscribe_discovery() {
             let tx_disc = events_tx.clone();
             let cancel_disc = cancel.clone();
+            let ep_disc = Arc::clone(&endpoint);
+            let managed_disc = Arc::clone(&managed_transfers);
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -499,9 +509,51 @@ impl VeloceEngine {
                         evt = disc_rx.recv() => {
                             match evt {
                                 Ok(DiscoveryEvent::PeerDiscovered(peer)) => {
+                                    let peer_id = peer.node_id;
                                     let _ = tx_disc.send(EngineEvent::PeerDiscovered {
                                         peer: PeerDto::from(peer),
                                     });
+                                    let to_resume: Vec<(String, ManagedTransfer)> = {
+                                        let mut map = managed_disc
+                                            .lock()
+                                            .expect("managed_transfers lock poisoned");
+                                        let mut ready = Vec::new();
+                                        for (tid, entry) in map.iter_mut() {
+                                            if entry.paused
+                                                && !entry.hosted
+                                                && entry.auto_resume_peer == Some(peer_id)
+                                            {
+                                                entry.paused = false;
+                                                entry.auto_resume_peer = None;
+                                                ready.push((tid.clone(), entry.clone()));
+                                            }
+                                        }
+                                        ready
+                                    };
+                                    for (tid, plan) in to_resume {
+                                        if let (Some(ticket_code), Some(out_dir)) =
+                                            (plan.ticket_code, plan.output_dir)
+                                        {
+                                            if let Ok(ticket) = SessionTicket::decode(&ticket_code) {
+                                                let _ = tx_disc.send(EngineEvent::TransferResumed {
+                                                    transfer_id: tid.clone(),
+                                                    direction: plan.direction.clone(),
+                                                });
+                                                let cancel_tok =
+                                                    ep_disc.prepare_transfer_cancellation(&tid);
+                                                spawn_join_task_parts(
+                                                    Arc::clone(&ep_disc),
+                                                    tx_disc.clone(),
+                                                    Arc::clone(&managed_disc),
+                                                    tid,
+                                                    ticket,
+                                                    out_dir,
+                                                    plan.parallel_streams,
+                                                    cancel_tok,
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                                 Ok(DiscoveryEvent::PeerLost(node_id)) => {
                                     let _ = tx_disc.send(EngineEvent::PeerLost {
@@ -521,7 +573,7 @@ impl VeloceEngine {
             endpoint,
             profile,
             pending_offers,
-            managed_transfers: Arc::new(Mutex::new(HashMap::new())),
+            managed_transfers,
             events_tx,
             parallel_streams,
             cancel,
@@ -647,6 +699,7 @@ impl VeloceEngine {
                     parallel_streams: self.parallel_streams,
                     hosted: true,
                     paused: false,
+                    auto_resume_peer: None,
                 },
             );
 
@@ -746,6 +799,7 @@ impl VeloceEngine {
                     parallel_streams: streams,
                     hosted: false,
                     paused: false,
+                    auto_resume_peer: None,
                 },
             );
 
@@ -767,62 +821,16 @@ impl VeloceEngine {
         streams: usize,
         cancel: CancellationToken,
     ) {
-        let ep = Arc::clone(&self.endpoint);
-        let tx = self.events_tx.clone();
-        let managed = Arc::clone(&self.managed_transfers);
-        let tid = transfer_id;
-
-        tokio::spawn(async move {
-            match ep
-                .join_session_with_cancel(&ticket, out_dir, Some(streams), cancel)
-                .await
-            {
-                Ok(summary) => {
-                    managed
-                        .lock()
-                        .expect("managed_transfers lock poisoned")
-                        .remove(&tid);
-                    let _ = tx.send(EngineEvent::TransferCompleted {
-                        transfer_id: tid,
-                        direction: "receive".into(),
-                        total_bytes: summary.total_bytes,
-                        total_chunks: summary.total_chunks,
-                        elapsed_ms: summary.data_elapsed_ms,
-                        average_speed_bytes_per_sec: summary.steady_state_speed_bytes_per_sec,
-                        output_paths: summary
-                            .finalized_paths
-                            .into_iter()
-                            .map(|p| p.display().to_string())
-                            .collect(),
-                    });
-                }
-                Err(err) => {
-                    // If the transfer was explicitly paused, suppress TransferFailed so the UI
-                    // keeps the paused state & .veloce-resume-*.state intact for later resume.
-                    let is_paused = managed
-                        .lock()
-                        .expect("managed_transfers lock poisoned")
-                        .get(&tid)
-                        .is_some_and(|m| m.paused);
-                    if !is_paused {
-                        // Mark paused/retryable so the user can one-tap Retry/Resume from saved
-                        // `.veloce-resume-*.state` without re-entering the ticket!
-                        if let Some(entry) = managed
-                            .lock()
-                            .expect("managed_transfers lock poisoned")
-                            .get_mut(&tid)
-                        {
-                            entry.paused = true;
-                        }
-                        let _ = tx.send(EngineEvent::TransferFailed {
-                            transfer_id: tid,
-                            direction: "receive".into(),
-                            error: err.to_string(),
-                        });
-                    }
-                }
-            }
-        });
+        spawn_join_task_parts(
+            Arc::clone(&self.endpoint),
+            self.events_tx.clone(),
+            Arc::clone(&self.managed_transfers),
+            transfer_id,
+            ticket,
+            out_dir,
+            streams,
+            cancel,
+        );
     }
 
     /// Pauses an active transfer while preserving verified chunks in `.veloce-resume-*.state`
@@ -847,6 +855,7 @@ impl VeloceEngine {
                 return false;
             }
             entry.paused = true;
+            entry.auto_resume_peer = None;
             (entry.direction.clone(), entry.hosted)
         };
 
@@ -884,6 +893,7 @@ impl VeloceEngine {
                 return Ok(false);
             }
             entry.paused = false;
+            entry.auto_resume_peer = None;
             entry.clone()
         };
 
@@ -968,6 +978,85 @@ impl VeloceEngine {
         self.cancel.cancel();
         self.endpoint.shutdown();
     }
+}
+
+fn is_transient_network_error(err: &TransportError) -> bool {
+    matches!(
+        err,
+        TransportError::Connection(_)
+            | TransportError::Timeout(_)
+            | TransportError::Connect(_)
+            | TransportError::Write(_)
+            | TransportError::Read(_)
+            | TransportError::Io(_)
+            | TransportError::NatTraversal(_)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_join_task_parts(
+    ep: Arc<VeloceEndpoint>,
+    tx: broadcast::Sender<EngineEvent>,
+    managed: Arc<Mutex<HashMap<String, ManagedTransfer>>>,
+    tid: String,
+    ticket: SessionTicket,
+    out_dir: PathBuf,
+    streams: usize,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        match ep
+            .join_session_with_cancel(&ticket, out_dir, Some(streams), cancel)
+            .await
+        {
+            Ok(summary) => {
+                managed
+                    .lock()
+                    .expect("managed_transfers lock poisoned")
+                    .remove(&tid);
+                let _ = tx.send(EngineEvent::TransferCompleted {
+                    transfer_id: tid,
+                    direction: "receive".into(),
+                    total_bytes: summary.total_bytes,
+                    total_chunks: summary.total_chunks,
+                    elapsed_ms: summary.data_elapsed_ms,
+                    average_speed_bytes_per_sec: summary.steady_state_speed_bytes_per_sec,
+                    output_paths: summary
+                        .finalized_paths
+                        .into_iter()
+                        .map(|p| p.display().to_string())
+                        .collect(),
+                });
+            }
+            Err(err) => {
+                // If the transfer was explicitly paused, suppress TransferFailed so the UI
+                // keeps the paused state & .veloce-resume-*.state intact for later resume.
+                let is_paused = managed
+                    .lock()
+                    .expect("managed_transfers lock poisoned")
+                    .get(&tid)
+                    .is_some_and(|m| m.paused);
+                if !is_paused {
+                    let retryable = is_transient_network_error(&err);
+                    // Mark paused/retryable so both automatic network-reconnect recovery and
+                    // manual one-tap Retry resume from `.veloce-resume-*.state` cleanly.
+                    if let Some(entry) = managed
+                        .lock()
+                        .expect("managed_transfers lock poisoned")
+                        .get_mut(&tid)
+                    {
+                        entry.paused = true;
+                        entry.auto_resume_peer = retryable.then_some(ticket.node_id);
+                    }
+                    let _ = tx.send(EngineEvent::TransferFailed {
+                        transfer_id: tid,
+                        direction: "receive".into(),
+                        error: err.to_string(),
+                    });
+                }
+            }
+        }
+    });
 }
 
 fn direction_str(d: TransferDirection) -> &'static str {

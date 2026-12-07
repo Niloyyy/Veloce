@@ -1045,4 +1045,73 @@ mod tests {
         sender.shutdown();
         receiver.shutdown();
     }
+
+    #[tokio::test]
+    async fn join_session_auto_reconnect_remains_cancellable_during_backoff() {
+        use std::time::{Duration, Instant};
+
+        let src_dir = tempdir().unwrap();
+        let dst_dir = tempdir().unwrap();
+        let file_path = src_dir.path().join("resume_me.bin");
+        let payload: Vec<u8> = (0..180_000u32).map(|i| ((i * 13) % 251) as u8).collect();
+        fs::write(&file_path, &payload).unwrap();
+
+        let source = ChunkSource::from_paths_async(vec![file_path], Some(32 * 1024))
+            .await
+            .unwrap();
+        let (sender, _s_ch) = VeloceEndpoint::bind(loopback_opts("ReconnectSender"))
+            .await
+            .unwrap();
+        let (receiver, _r_ch) = VeloceEndpoint::bind(loopback_opts("ReconnectReceiver"))
+            .await
+            .unwrap();
+
+        // Pre-seed one verified chunk so `.veloce-resume-*.state` exists and triggers auto-reconnect.
+        {
+            let asm = ChunkAssembler::open(dst_dir.path(), source.manifest().clone()).unwrap();
+            let c0 = source.read_chunk(0).unwrap();
+            asm.write_verified_chunk(c0.chunk_index, &c0.data, &c0.proof)
+                .unwrap();
+            asm.persist_state().unwrap();
+        }
+
+        let hosted = sender
+            .host_session(source.clone(), vec![sender.listen_addr()], vec![])
+            .unwrap();
+        let mut unreachable_ticket = hosted.ticket.clone();
+        // Bind a throwaway UDP socket and drop it so its loopback port refuses/blackholes traffic.
+        let closed_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dead_addr = closed_sock.local_addr().unwrap();
+        drop(closed_sock);
+        unreachable_ticket.direct_addrs = vec![dead_addr];
+        let transfer_id = hosted.transfer_id.clone();
+
+        let receiver_cancel = receiver.clone();
+        let tid_cancel = transfer_id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert!(receiver_cancel.cancel_transfer(&tid_cancel));
+        });
+
+        let started = Instant::now();
+        let cancel = receiver.prepare_transfer_cancellation(&transfer_id);
+        let err = receiver
+            .join_session_with_cancel(
+                &unreachable_ticket,
+                dst_dir.path().to_path_buf(),
+                Some(2),
+                cancel,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TransportError::Cancelled(_)));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "cancel during reconnect stalled for {:?}",
+            started.elapsed()
+        );
+
+        sender.shutdown();
+        receiver.shutdown();
+    }
 }

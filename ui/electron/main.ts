@@ -97,6 +97,12 @@ interface PersistedDesktopSettings extends DesktopSettings {
   deviceNameCustom?: boolean;
 }
 
+export interface SharedDesktopPayload {
+  paths: string[];
+  text?: string;
+  ticketCode?: string;
+}
+
 const DETECTED_DEVICE_NAME = detectHardwareModelName();
 
 let mainWindow: BrowserWindow | null = null;
@@ -109,6 +115,8 @@ let deviceNameCustom = false;
 let isQuitting = false;
 let shownBackgroundHint = false;
 let powerBlockerId: number | null = null;
+let pendingSharedPayload: SharedDesktopPayload | null = null;
+let rendererSubscribedToShare = false;
 const activeTransferIds = new Set<string>();
 
 function defaultSettings(): DesktopSettings {
@@ -452,6 +460,69 @@ function resolveAppIconPath(): string | undefined {
   return undefined;
 }
 
+function extractSharePayloadFromArgv(
+  argv: string[],
+  workingDir?: string,
+): SharedDesktopPayload | null {
+  const paths: string[] = [];
+  let text: string | undefined;
+  let ticketCode: string | undefined;
+  const appRoot = path.resolve(app.getAppPath());
+  // In packaged builds argv[0] is the binary; in unpackaged dev runs argv[1] is the app entry path.
+  const startIndex = app.isPackaged ? 1 : 2;
+
+  for (let i = startIndex; i < argv.length; i++) {
+    const raw = argv[i]?.trim();
+    if (!raw) continue;
+    if (raw === "--send-text" && i + 1 < argv.length) {
+      const next = argv[++i]?.trim();
+      if (next) text = next;
+      continue;
+    }
+    if (raw.startsWith("--send-text=")) {
+      const next = raw.slice("--send-text=".length).trim();
+      if (next) text = next;
+      continue;
+    }
+    if (raw.startsWith("-")) continue;
+    if (raw.startsWith("veloce://") || raw.startsWith("veloce1")) {
+      ticketCode = raw;
+      continue;
+    }
+    const candidate = workingDir && !path.isAbsolute(raw) ? path.resolve(workingDir, raw) : path.resolve(raw);
+    if (candidate === appRoot) continue;
+    try {
+      if (fs.existsSync(candidate) && !paths.includes(candidate)) {
+        paths.push(candidate);
+      }
+    } catch {
+      // Ignore unreadable arguments.
+    }
+  }
+
+  if (paths.length === 0 && !text && !ticketCode) {
+    return null;
+  }
+  return { paths, text, ticketCode };
+}
+
+function enqueueSharedPayload(payload: SharedDesktopPayload): void {
+  if (payload.paths.length === 0 && !payload.text && !payload.ticketCode) return;
+  if (rendererSubscribedToShare && mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("veloce:shared", payload);
+    showMainWindow();
+    return;
+  }
+  const mergedPaths = Array.from(
+    new Set([...(pendingSharedPayload?.paths ?? []), ...payload.paths]),
+  );
+  pendingSharedPayload = {
+    paths: mergedPaths,
+    text: payload.text ?? pendingSharedPayload?.text,
+    ticketCode: payload.ticketCode ?? pendingSharedPayload?.ticketCode,
+  };
+}
+
 function showMainWindow(): void {
   if (!mainWindow || mainWindow.isDestroyed()) {
     createWindow();
@@ -486,6 +557,20 @@ function refreshTrayMenu(): void {
     {
       label: "Open Veloce",
       click: () => showMainWindow(),
+    },
+    {
+      label: "Send Files…",
+      click: async () => {
+        showMainWindow();
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        const res = await dialog.showOpenDialog(mainWindow, {
+          title: "Select files to send",
+          properties: ["openFile", "multiSelections"],
+        });
+        if (!res.canceled && res.filePaths.length > 0) {
+          enqueueSharedPayload({ paths: res.filePaths });
+        }
+      },
     },
     {
       label: "Keep Running in Background",
@@ -585,12 +670,20 @@ function createWindow(): void {
   });
 
   mainWindow.on("closed", () => {
+    rendererSubscribedToShare = false;
     mainWindow = null;
   });
 }
 
 function registerIpcHandlers(): void {
   ipcMain.handle("veloce:getStatus", () => buildStatusPayload());
+
+  ipcMain.handle("veloce:consumePendingShare", () => {
+    rendererSubscribedToShare = true;
+    const payload = pendingSharedPayload;
+    pendingSharedPayload = null;
+    return payload;
+  });
 
   ipcMain.handle("veloce:getSettings", () => currentSettings);
 
@@ -842,12 +935,36 @@ const singleInstanceLock = app.requestSingleInstanceLock();
 if (!singleInstanceLock) {
   app.quit();
 } else {
-  app.on("second-instance", () => {
+  app.on("second-instance", (_event, commandLine, workingDirectory) => {
+    const shared = extractSharePayloadFromArgv(commandLine, workingDirectory);
+    if (shared) {
+      enqueueSharedPayload(shared);
+    }
     showMainWindow();
+  });
+
+  app.on("open-file", (event, filePath) => {
+    event.preventDefault();
+    if (filePath && fs.existsSync(filePath)) {
+      enqueueSharedPayload({ paths: [filePath] });
+      showMainWindow();
+    }
+  });
+
+  app.on("open-url", (event, url) => {
+    event.preventDefault();
+    if (url && (url.startsWith("veloce://") || url.startsWith("veloce1"))) {
+      enqueueSharedPayload({ paths: [], ticketCode: url });
+      showMainWindow();
+    }
   });
 
   app.whenReady().then(async () => {
     currentSettings = loadPersistedSettings();
+    const launchShare = extractSharePayloadFromArgv(process.argv, process.cwd());
+    if (launchShare) {
+      enqueueSharedPayload(launchShare);
+    }
     ensureTray();
     await initNativeEngine();
     registerIpcHandlers();
