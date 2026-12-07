@@ -2,23 +2,32 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::File;
 use std::os::fd::FromRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use core_ffi::{StartSessionResultDto, VeloceEngine};
 use core_transport::{StreamFile, StreamInput};
-use tokio::io::AsyncSeekExt;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 const PREFIX: &str = "veloce-document:";
+const STAGING_PREFIX: &str = "veloce-send-";
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
 static DOCUMENTS: LazyLock<Mutex<HashMap<i64, Document>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static STAGED_SESSIONS: LazyLock<Mutex<HashMap<String, StagedSession>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 struct Document {
     file: File,
     offset: u64,
     size: Option<u64>,
+}
+
+struct StagedSession {
+    _dir: TempDir,
+    hosted: bool,
 }
 
 #[no_mangle]
@@ -29,8 +38,16 @@ extern "system" fn Java_dev_veloce_p2p_SendDocuments_registerDocument(
     offset: i64,
     length: i64,
 ) -> i64 {
-    // SendDocuments transfers ownership of a live ParcelFileDescriptor with detachFd.
+    if fd < 0 {
+        return -1;
+    }
+    // SAFETY: `fd >= 0` was validated above and SendDocuments transfers ownership of a freshly
+    // detached ParcelFileDescriptor via detachFd().
     let file = unsafe { File::from_raw_fd(fd) };
+    let Ok(offset) = u64::try_from(offset) else {
+        // Dropping `file` closes the detached descriptor cleanly before returning an error.
+        return -1;
+    };
     let id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     DOCUMENTS
         .lock()
@@ -39,7 +56,7 @@ extern "system" fn Java_dev_veloce_p2p_SendDocuments_registerDocument(
             id,
             Document {
                 file,
-                offset: offset as u64,
+                offset,
                 size: u64::try_from(length).ok(),
             },
         );
@@ -58,6 +75,46 @@ extern "system" fn Java_dev_veloce_p2p_SendDocuments_releaseDocument(
         .remove(&id);
 }
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn cleanup_stale_staging_dirs(dirs: &[&Path]) {
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_staged = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.starts_with(STAGING_PREFIX));
+            if is_staged && path.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn release_staged_session(transfer_id: &str, force: bool) {
+    let mut staged = STAGED_SESSIONS
+        .lock()
+        .expect("staged sessions lock poisoned");
+    let should_remove = staged
+        .get(transfer_id)
+        .is_some_and(|session| force || !session.hosted);
+    if should_remove {
+        staged.remove(transfer_id);
+    }
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn clear_all_staged_sessions() {
+    STAGED_SESSIONS
+        .lock()
+        .expect("staged sessions lock poisoned")
+        .clear();
+}
+
 struct Source {
     document: Document,
     name: String,
@@ -73,7 +130,7 @@ pub(crate) async fn start_session(
     paths: Vec<String>,
     target_peer: Option<String>,
     relay_hints: Vec<String>,
-    cache_dir: &std::path::Path,
+    cache_dir: &Path,
 ) -> Result<StartSessionResultDto, String> {
     if !paths.iter().any(|path| path.starts_with(PREFIX)) {
         return engine
@@ -102,6 +159,10 @@ pub(crate) async fn start_session(
         })
         .collect::<Result<_, &str>>()?;
 
+    let is_lan_push = target_peer
+        .as_deref()
+        .is_some_and(|peer| !peer.trim().is_empty());
+
     if let Some(target) = target_peer
         .as_deref()
         .filter(|peer| !peer.trim().is_empty())
@@ -117,9 +178,12 @@ pub(crate) async fn start_session(
         }
     }
 
-    // The legacy wire protocol requires a seekable path and all checksums before the offer.
+    // The legacy/global wire protocol requires a seekable path and all checksums before the offer.
+    tokio::fs::create_dir_all(cache_dir)
+        .await
+        .map_err(|e| e.to_string())?;
     let cache = tempfile::Builder::new()
-        .prefix("veloce-send-")
+        .prefix(STAGING_PREFIX)
         .tempdir_in(cache_dir)
         .map_err(|e| e.to_string())?;
     let mut staged = Vec::with_capacity(selection.len());
@@ -139,11 +203,25 @@ pub(crate) async fn start_session(
             }
         }
     }
-    // ChunkSource retains each open file after indexing, so unlinking temporary paths is safe on Android.
-    engine
+
+    let result = engine
         .start_session(staged, target_peer, relay_hints)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    // Retain the staging TempDir until the session ends (avoiding `.fuse_hidden*` orphaned dirs
+    // if the fallback staging dir sits on FUSE and preventing premature unlinking).
+    STAGED_SESSIONS
+        .lock()
+        .expect("staged sessions lock poisoned")
+        .insert(
+            result.transfer_id.clone(),
+            StagedSession {
+                _dir: cache,
+                hosted: !is_lan_push,
+            },
+        );
+    Ok(result)
 }
 
 type StreamingInputs = (Vec<StreamFile>, Vec<StreamInput>);
@@ -152,15 +230,18 @@ fn streaming_inputs(selection: &[Selection]) -> std::io::Result<Option<Streaming
     let mut files = Vec::with_capacity(selection.len());
     let mut inputs = Vec::with_capacity(selection.len());
     for item in selection {
-        let (file, size, offset, name) = match item {
+        let (file, size, offset, verify_eof, name) = match item {
             Selection::Document(source) => {
                 let Some(size) = source.document.size else {
                     return Ok(None);
                 };
+                let verify_eof =
+                    should_verify_eof(&source.document.file, source.document.offset, size);
                 (
                     source.document.file.try_clone()?,
                     size,
                     source.document.offset,
+                    verify_eof,
                     source.name.clone(),
                 )
             }
@@ -171,20 +252,36 @@ fn streaming_inputs(selection: &[Selection]) -> std::io::Result<Option<Streaming
                     return Ok(None);
                 }
                 let name = safe_name(&path.file_name().unwrap_or_default().to_string_lossy());
-                (file, metadata.len(), 0, name)
+                (file, metadata.len(), 0, true, name)
             }
         };
         files.push(StreamFile {
             relative_path: name,
             size,
         });
-        inputs.push(StreamInput { file, offset });
+        inputs.push(StreamInput {
+            file,
+            offset,
+            verify_eof,
+        });
     }
     Ok(Some((files, inputs)))
 }
 
-async fn copy_document(document: Document, path: &std::path::Path) -> std::io::Result<()> {
-    use tokio::io::AsyncReadExt;
+fn should_verify_eof(file: &File, offset: u64, size: u64) -> bool {
+    if offset > 0 {
+        return false;
+    }
+    match file.metadata() {
+        Ok(meta) if meta.is_file() => meta.len() == size,
+        _ => true,
+    }
+}
+
+async fn copy_document(document: Document, path: &Path) -> std::io::Result<()> {
+    let verify_eof = document
+        .size
+        .is_some_and(|size| should_verify_eof(&document.file, document.offset, size));
     let mut input = tokio::fs::File::from_std(document.file);
     if document.offset != 0 {
         input
@@ -193,11 +290,20 @@ async fn copy_document(document: Document, path: &std::path::Path) -> std::io::R
     }
     let mut output = tokio::fs::File::create(path).await?;
     if let Some(size) = document.size {
-        if tokio::io::copy(&mut input.take(size), &mut output).await? != size {
+        if tokio::io::copy(&mut (&mut input).take(size), &mut output).await? != size {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "Incomplete selected document",
             ));
+        }
+        if verify_eof {
+            let mut extra = [0u8; 1];
+            if input.read(&mut extra).await? != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Selected document exceeded its reported size",
+                ));
+            }
         }
     } else {
         tokio::io::copy(&mut input, &mut output).await?;
@@ -230,6 +336,32 @@ mod tests {
     use std::io::Write;
     use std::os::fd::IntoRawFd;
 
+    #[test]
+    fn register_document_rejects_negative_fd_and_offset() {
+        assert_eq!(
+            Java_dev_veloce_p2p_SendDocuments_registerDocument(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                -1,
+                0,
+                10,
+            ),
+            -1
+        );
+
+        let file = tempfile::tempfile().unwrap();
+        assert_eq!(
+            Java_dev_veloce_p2p_SendDocuments_registerDocument(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                file.into_raw_fd(),
+                -5,
+                10,
+            ),
+            -1
+        );
+    }
+
     #[tokio::test]
     async fn legacy_document_send_uses_the_asset_range_and_releases_the_descriptor() {
         let cache = tempfile::tempdir().unwrap();
@@ -242,6 +374,7 @@ mod tests {
             7,
             7,
         );
+        assert!(id > 0);
         let engine = VeloceEngine::init(core_ffi::EngineConfigDto {
             device_name: "Android".into(),
             bind_addr: Some("127.0.0.1:0".into()),
@@ -263,7 +396,27 @@ mod tests {
         assert_eq!(result.total_size, 7);
         assert_eq!(result.files[0].relative_path, "document.bin");
         assert!(!DOCUMENTS.lock().unwrap().contains_key(&id));
+        assert!(cache.path().read_dir().unwrap().next().is_some());
+
+        release_staged_session(&result.transfer_id, true);
         assert!(cache.path().read_dir().unwrap().next().is_none());
         engine.shutdown();
+    }
+
+    #[test]
+    fn cleanup_stale_staging_dirs_only_removes_veloce_send_dirs() {
+        let root = tempfile::tempdir().unwrap();
+        let stale = root.path().join("veloce-send-stale123");
+        let keep_dir = root.path().join("keep-me");
+        let keep_file = root.path().join("veloce-send-not-a-dir.txt");
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::write(stale.join("orphan.bin"), b"data").unwrap();
+        std::fs::create_dir(&keep_dir).unwrap();
+        std::fs::write(&keep_file, b"keep").unwrap();
+
+        cleanup_stale_staging_dirs(&[root.path()]);
+        assert!(!stale.exists());
+        assert!(keep_dir.exists());
+        assert!(keep_file.exists());
     }
 }

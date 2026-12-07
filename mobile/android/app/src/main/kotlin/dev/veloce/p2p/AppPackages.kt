@@ -1,5 +1,8 @@
 package dev.veloce.p2p
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
@@ -18,12 +21,20 @@ import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
 private const val APK_COPY_BUFFER_SIZE = 256 * 1024
+private const val MAX_BUNDLE_ENTRIES = 256
+private const val MAX_BUNDLE_UNCOMPRESSED_BYTES = 4L * 1024L * 1024L * 1024L
+private const val APP_CACHE_MAX_BYTES = 256L * 1024L * 1024L
+private const val APP_CACHE_RECENT_PROTECT_MS = 10L * 60L * 1000L
+private const val APP_CACHE_STALE_AGE_MS = 60L * 60L * 1000L
+private const val INSTALL_CHANNEL_ID = "veloce_app_installs"
+private const val INSTALL_NOTIFICATION_BASE_ID = 42000
 
 internal class AppPackages(private val context: Context) {
     private val packageManager = context.packageManager
 
     @Suppress("DEPRECATION")
     fun listInstalledApps(): List<Map<String, String>> {
+        runCatching { pruneCache() }
         val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         return packageManager.queryIntentActivities(launcher, 0)
             .map { it.activityInfo.applicationInfo }
@@ -51,10 +62,24 @@ internal class AppPackages(private val context: Context) {
             .replace(Regex("[^\\p{L}\\p{N} _.-]"), "_").take(48).trim(' ', '.')
         val identifier = packageName.takeLast(48)
         val filename = if (label.isEmpty()) "$identifier.$extension" else "$label - $identifier.$extension"
-        val folder = File(context.cacheDir, "app-transfers/$packageName/${info.lastUpdateTime}")
+        val packageRoot = File(context.cacheDir, "app-transfers/$packageName")
+        val versionName = info.lastUpdateTime.toString()
+        val folder = File(packageRoot, versionName)
+
+        // Remove superseded cached versions of this package before staging.
+        packageRoot.listFiles()?.forEach { child ->
+            if (child.name != versionName) {
+                child.deleteRecursively()
+            }
+        }
+        runCatching { pruneCache(keepPackage = packageName) }
+
         check(folder.isDirectory || folder.mkdirs()) { "Could not prepare an app transfer." }
         val destination = File(folder, filename)
-        if (destination.isFile) return destination.absolutePath
+        if (destination.isFile) {
+            destination.setLastModified(System.currentTimeMillis())
+            return destination.absolutePath
+        }
 
         val temporary = File.createTempFile("package-", ".tmp", folder)
         try {
@@ -76,6 +101,45 @@ internal class AppPackages(private val context: Context) {
             return destination.absolutePath
         } finally {
             temporary.delete()
+        }
+    }
+
+    private fun pruneCache(keepPackage: String? = null) {
+        val root = File(context.cacheDir, "app-transfers")
+        if (!root.isDirectory) return
+        val now = System.currentTimeMillis()
+        val entries = mutableListOf<Triple<File, Long, Long>>()
+        var totalSize = 0L
+
+        for (pkgDir in root.listFiles().orEmpty()) {
+            if (!pkgDir.isDirectory) {
+                pkgDir.delete()
+                continue
+            }
+            val files = pkgDir.walkTopDown().filter { it.isFile }.toList()
+            if (files.isEmpty()) {
+                if (pkgDir.name != keepPackage) pkgDir.deleteRecursively()
+                continue
+            }
+            val size = files.sumOf { it.length() }
+            val latestModified = files.maxOf { it.lastModified() }
+            if (pkgDir.name != keepPackage && now - latestModified > APP_CACHE_STALE_AGE_MS) {
+                pkgDir.deleteRecursively()
+                continue
+            }
+            totalSize += size
+            entries.add(Triple(pkgDir, size, latestModified))
+        }
+
+        if (totalSize <= APP_CACHE_MAX_BYTES) return
+        for ((pkgDir, size, latestModified) in entries.sortedBy { it.third }) {
+            if (totalSize <= APP_CACHE_MAX_BYTES) break
+            if (pkgDir.name == keepPackage) continue
+            // Never delete an app staged within the last 10 minutes (may be mid-transfer).
+            if (now - latestModified < APP_CACHE_RECENT_PROTECT_MS) continue
+            if (pkgDir.deleteRecursively()) {
+                totalSize -= size
+            }
         }
     }
 
@@ -138,16 +202,24 @@ internal class AppPackages(private val context: Context) {
             }
             ZipFile(bundle).use { archive ->
                 val entries = archive.entries().toList()
+                require(entries.isNotEmpty() && entries.size <= MAX_BUNDLE_ENTRIES) {
+                    "This is not a supported app bundle."
+                }
                 val base = entries.singleOrNull { it.name == "base.apk" }
                 require(base != null && entries.all {
                     !it.isDirectory && it.name.endsWith(".apk") &&
                         '/' !in it.name && '\\' !in it.name && it.size > 0
-                }) { "This is not a supported Veloce app bundle." }
+                }) { "This is not a supported app bundle." }
 
-                var remaining = bundle.length()
+                // Allow both Veloce's uncompressed .apks and standard DEFLATE-compressed .apks
+                // bundles while strictly defending against zip bombs.
+                val maxUncompressedBytes = maxOf(
+                    bundle.length().coerceAtMost(Long.MAX_VALUE / 8L) * 8L,
+                    64L * 1024L * 1024L,
+                ).coerceAtMost(MAX_BUNDLE_UNCOMPRESSED_BYTES)
+                var remaining = maxUncompressedBytes
                 for ((index, entry) in entries.withIndex()) {
-                    // Bound decompression to the size of the transferred archive.
-                    require(entry.size <= remaining) { "This is not a supported Veloce app bundle." }
+                    require(entry.size <= remaining) { "This app bundle exceeds safe size limits." }
                     remaining -= entry.size
                     val name = if (entry == base) "base.apk" else "split-$index.apk"
                     archive.getInputStream(entry).use { input ->
@@ -188,32 +260,106 @@ internal class AppPackages(private val context: Context) {
 class AppInstallResultReceiver : BroadcastReceiver() {
     @Suppress("DEPRECATION")
     override fun onReceive(context: Context, intent: Intent) {
+        val sessionId = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
+        val notificationId = INSTALL_NOTIFICATION_BASE_ID + (sessionId.coerceAtLeast(0) % 1000)
+        val notificationManager =
+            context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+
         when (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
                 val confirmation = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
                 if (confirmation != null) {
-                    try {
-                        context.startActivity(confirmation.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    val launchIntent = Intent(confirmation).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    if (MainActivity.isForeground) {
+                        try {
+                            context.startActivity(launchIntent)
+                            return
+                        } catch (_: ActivityNotFoundException) {
+                            // The device has no available system installer.
+                        } catch (_: SecurityException) {
+                            if (postConfirmationNotification(context, notificationManager, notificationId, launchIntent)) {
+                                return
+                            }
+                        }
+                    } else if (postConfirmationNotification(context, notificationManager, notificationId, launchIntent)) {
+                        // On Android 14/15, Background Activity Launch restrictions can silently
+                        // drop startActivity() from a BroadcastReceiver when backgrounded.
                         return
-                    } catch (_: ActivityNotFoundException) {
-                        // The device has no available system installer.
-                    } catch (_: SecurityException) {
-                        // A device policy can block the confirmation activity.
+                    } else {
+                        try {
+                            context.startActivity(launchIntent)
+                            return
+                        } catch (_: ActivityNotFoundException) {
+                            // The device has no available system installer.
+                        } catch (_: SecurityException) {
+                            // Blocked by Background Activity Launch or device policy.
+                        }
                     }
                 }
-                val sessionId = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
                 if (sessionId >= 0) {
                     runCatching { context.packageManager.packageInstaller.abandonSession(sessionId) }
                 }
                 Toast.makeText(context, "Could not open the Android installer.", Toast.LENGTH_LONG).show()
             }
-            PackageInstaller.STATUS_SUCCESS ->
+            PackageInstaller.STATUS_SUCCESS -> {
+                notificationManager?.cancel(notificationId)
                 Toast.makeText(context, "App installed", Toast.LENGTH_SHORT).show()
-            PackageInstaller.STATUS_FAILURE_ABORTED -> Unit
+            }
+            PackageInstaller.STATUS_FAILURE_ABORTED -> {
+                notificationManager?.cancel(notificationId)
+            }
             else -> {
+                notificationManager?.cancel(notificationId)
                 val detail = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
                 Toast.makeText(context, detail ?: "Android could not install this app.", Toast.LENGTH_LONG).show()
             }
+        }
+    }
+
+    private fun postConfirmationNotification(
+        context: Context,
+        manager: NotificationManager?,
+        notificationId: Int,
+        confirmation: Intent,
+    ): Boolean {
+        if (manager == null) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !manager.areNotificationsEnabled()) {
+            return false
+        }
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    INSTALL_CHANNEL_ID,
+                    "App Installations",
+                    NotificationManager.IMPORTANCE_HIGH,
+                ).apply {
+                    description = "Confirm received Android app installations"
+                }
+                manager.createNotificationChannel(channel)
+            }
+            val pending = PendingIntent.getActivity(
+                context,
+                notificationId,
+                confirmation,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(context, INSTALL_CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(context)
+            }
+            val notification = builder
+                .setContentTitle("Ready to install app")
+                .setContentText("Tap to open the Android installer and confirm.")
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setAutoCancel(true)
+                .setContentIntent(pending)
+                .build()
+            manager.notify(notificationId, notification)
+            true
+        } catch (_: Exception) {
+            false
         }
     }
 }

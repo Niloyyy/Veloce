@@ -25,6 +25,7 @@ class VeloceMobileApp extends StatefulWidget {
 }
 
 class _VeloceMobileAppState extends State<VeloceMobileApp> {
+  final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
   late final VeloceController _controller;
   late final bool _ownsController;
   int _tabIndex = 0;
@@ -47,11 +48,18 @@ class _VeloceMobileAppState extends State<VeloceMobileApp> {
       _shownOfferId = offer.transferId;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || _controller.pendingOffer?.transferId != offer.transferId) {
+          if (_shownOfferId == offer.transferId) _shownOfferId = null;
+          return;
+        }
+        final navContext = _navigatorKey.currentContext;
+        if (navContext == null || !navContext.mounted) {
+          _shownOfferId = null;
           return;
         }
         showModalBottomSheet<void>(
-          context: context,
+          context: navContext,
           isDismissible: false,
+          isScrollControlled: true,
           builder: (ctx) => ListenableBuilder(
             listenable: _controller,
             builder: (_, __) => _controller.pendingOffer?.transferId != offer.transferId
@@ -79,7 +87,14 @@ class _VeloceMobileAppState extends State<VeloceMobileApp> {
                     },
                   ),
           ),
-        );
+        ).whenComplete(() {
+          if (_shownOfferId == offer.transferId) {
+            _shownOfferId = null;
+          }
+          if (mounted && _controller.pendingOffer != null) {
+            _onControllerChanged();
+          }
+        });
       });
     } else if (offer == null) {
       _shownOfferId = null;
@@ -102,6 +117,7 @@ class _VeloceMobileAppState extends State<VeloceMobileApp> {
       builder: (context, _) {
         final activeTheme = _controller.activeThemeId;
         return MaterialApp(
+          navigatorKey: _navigatorKey,
           title: 'Veloce',
           debugShowCheckedModeBanner: false,
           theme: buildVeloceTheme(activeTheme),

@@ -51,6 +51,7 @@ class VelocePlatformService {
 
   bool get supportsAppTransfers => Platform.isAndroid;
   bool get supportsDocumentStreaming => Platform.isAndroid;
+  bool get supportsBackgroundTransferService => Platform.isAndroid;
 
   Future<List<PickedSendDocument>> pickSendDocuments({required bool media}) async {
     final entries = await _platformCall<List<dynamic>>(

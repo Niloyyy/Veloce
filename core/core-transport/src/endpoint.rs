@@ -1046,6 +1046,7 @@ impl VeloceEndpoint {
             .map(|id| format!("{}.veloce.local", id.to_base32()))
             .unwrap_or_else(|| "veloce.local".into());
 
+        let won = Arc::new(AtomicBool::new(false));
         let mut racers = JoinSet::new();
         for &addr in target_addrs
             .iter()
@@ -1056,20 +1057,32 @@ impl VeloceEndpoint {
             .take(8)
         {
             let connecting = self.endpoint.connect_with(client_cfg.clone(), addr, &sni);
+            let won_flag = Arc::clone(&won);
             racers.spawn(async move {
-                Ok::<_, TransportError>(
-                    tokio::time::timeout(Duration::from_secs(15), connecting?)
-                        .await
-                        .map_err(|_| {
-                            TransportError::Timeout(format!("QUIC connect to {addr}"))
-                        })??,
-                )
+                let conn = tokio::time::timeout(Duration::from_secs(15), connecting?)
+                    .await
+                    .map_err(|_| TransportError::Timeout(format!("QUIC connect to {addr}")))??;
+                if won_flag.swap(true, Ordering::AcqRel) {
+                    conn.close(0u32.into(), b"superseded");
+                    return Err(TransportError::Cancelled(
+                        "superseded by faster LAN address".into(),
+                    ));
+                }
+                Ok::<_, TransportError>(conn)
             });
         }
         let mut last_err = None;
         while let Some(joined) = racers.join_next().await {
             match joined {
-                Ok(Ok(connection)) => return Ok(connection),
+                Ok(Ok(connection)) => {
+                    racers.abort_all();
+                    while let Some(extra) = racers.try_join_next() {
+                        if let Ok(Ok(conn)) = extra {
+                            conn.close(0u32.into(), b"superseded");
+                        }
+                    }
+                    return Ok(connection);
+                }
                 Ok(Err(error)) => last_err = Some(error),
                 Err(error) => last_err = Some(TransportError::Connection(error.to_string())),
             }
@@ -1192,7 +1205,7 @@ impl VeloceEndpoint {
         offers_tx: mpsc::UnboundedSender<IncomingOffer>,
     ) -> Result<()> {
         let authed_peer = peer_node_id(&conn)?;
-        let (mut tx, mut rx) = tokio::time::timeout(Duration::from_secs(15), conn.accept_bi())
+        let (tx, mut rx) = tokio::time::timeout(Duration::from_secs(15), conn.accept_bi())
             .await
             .map_err(|_| TransportError::Timeout("waiting for a streaming offer".into()))??;
         let offer: StreamOffer = tokio::time::timeout(
@@ -1230,20 +1243,20 @@ impl VeloceEndpoint {
                 IncomingOfferDecision::Accept { output_dir } => {
                     streaming::receive(
                         &conn,
-                        offer,
-                        output_dir,
-                        (tx, rx),
-                        &self.progress_tx,
-                        pause,
-                        cancel,
+                        streaming::ReceiveParams {
+                            sender_node_id: authed_peer,
+                            offer,
+                            output_dir,
+                            stream: (tx, rx),
+                            progress: &self.progress_tx,
+                            pause,
+                            cancel,
+                        },
                     )
                     .await
                 }
                 IncomingOfferDecision::Reject { reason } => {
-                    write_frame(&mut tx, &ControlMessage::Reject { reason: reason.clone() }, MAX_CONTROL_FRAME_SIZE).await?;
-                    if tx.finish().is_ok() {
-                        let _ = tokio::time::timeout(Duration::from_secs(2), tx.stopped()).await;
-                    }
+                    streaming::reject(&conn, tx, reason.clone()).await?;
                     Err(TransportError::Rejected(reason))
                 }
             }

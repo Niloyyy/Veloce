@@ -319,7 +319,7 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
   final Map<String, TrustedPeer> _trustedPeers = {};
   final Map<String, TransferItem> _transfers = {};
   AppStartSessionResult? _activeSession;
-  AppEventIncomingOffer? _pendingOffer;
+  final List<AppEventIncomingOffer> _pendingOffers = [];
   StreamSubscription<AppEngineEvent>? _eventSub;
   bool _transferGuardsEnabled = false;
   Future<void> _transferGuardsUpdate = Future<void>.value();
@@ -354,7 +354,10 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
   bool get hasCompletedTransfers =>
       _transfers.values.any((t) => t.isTerminal);
   AppStartSessionResult? get activeSession => _activeSession;
-  AppEventIncomingOffer? get pendingOffer => _pendingOffer;
+  AppEventIncomingOffer? get pendingOffer =>
+      _pendingOffers.isEmpty ? null : _pendingOffers.first;
+  List<AppEventIncomingOffer> get pendingOffers =>
+      List.unmodifiable(_pendingOffers);
 
   void clearActionError() {
     if (_actionError != null) {
@@ -1086,9 +1089,8 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> acceptPendingOffer({bool trustSender = false}) async {
-    final offer = _pendingOffer;
-    if (offer == null) return;
-    _pendingOffer = null;
+    if (_pendingOffers.isEmpty) return;
+    final offer = _pendingOffers.removeAt(0);
     if (trustSender) {
       await trustPeer(
         nodeId: offer.senderNodeId,
@@ -1127,9 +1129,8 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void rejectPendingOffer() {
-    final offer = _pendingOffer;
-    if (offer == null) return;
-    _pendingOffer = null;
+    if (_pendingOffers.isEmpty) return;
+    final offer = _pendingOffers.removeAt(0);
     try {
       _bridge.rejectIncomingTransfer(
         transferId: offer.transferId,
@@ -1213,11 +1214,14 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
-  /// Auto-pauses active transfers when the OS suspends the app (crucial on iOS to flush
-  /// `.veloce-resume-*.state` cleanly before Jetsam/background socket reclamation).
+  /// Auto-pauses active transfers when the OS suspends the app on platforms without a
+  /// foreground transfer service (crucial on iOS to flush `.veloce-resume-*.state` cleanly
+  /// before Jetsam/background socket reclamation; Android keeps transfers running via
+  /// `VeloceTransferService`).
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused) {
+    if (!_platform.supportsBackgroundTransferService &&
+        state == AppLifecycleState.paused) {
       for (final item in _transfers.values) {
         if (item.status == TransferStatus.active && item.direction == 'receive') {
           try {
@@ -1264,7 +1268,8 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
             _actionError = _humanizeError(err);
           }
         } else {
-          _pendingOffer = event;
+          _pendingOffers.removeWhere((o) => o.transferId == event.transferId);
+          _pendingOffers.add(event);
         }
       case AppEventConnectionTypeChanged(:final transferId, :final connectionType):
         final existing = _transfers[transferId];
@@ -1284,8 +1289,10 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
           :final connectionType,
         ):
         final existing = _transfers[transferId];
-        if (existing?.isStreaming == true &&
-            (existing!.status == TransferStatus.paused || existing.isTerminal)) {
+        if (existing != null &&
+            (existing.status == TransferStatus.paused ||
+                existing.status == TransferStatus.cancelled ||
+                (existing.isStreaming && existing.isTerminal))) {
           return;
         }
         final initialSkipped = existing != null && existing.initialChunksVerified > 0
@@ -1383,8 +1390,16 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
           }
         }
       case AppEventTransferFailed(:final transferId, :final direction, :final error):
-        if (_pendingOffer?.transferId == transferId) _pendingOffer = null;
+        final wasPendingOffer = _pendingOffers.any((o) => o.transferId == transferId);
+        if (wasPendingOffer) {
+          _pendingOffers.removeWhere((o) => o.transferId == transferId);
+        }
         final existing = _transfers[transferId];
+        if (wasPendingOffer && existing == null) {
+          // Sender disconnected or cancelled before the user accepted the offer; dismiss
+          // cleanly without polluting transfer history or showing an error banner.
+          break;
+        }
         final isCancel = error.toLowerCase().contains('cancel');
         final humanized = _humanizeError(error);
         _transfers[transferId] = (existing ??

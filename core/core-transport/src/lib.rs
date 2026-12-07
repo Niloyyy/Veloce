@@ -237,6 +237,7 @@ mod tests {
                 vec![StreamInput {
                     file: fs::File::from(OwnedFd::from(reader)),
                     offset: 0,
+                    verify_eof: true,
                 }],
             )
             .unwrap();
@@ -276,6 +277,225 @@ mod tests {
         } if transfer_id == id && summary.total_bytes == total));
         let received = fs::read(output.path().join("large.bin")).unwrap();
         assert_eq!(received, [first.as_slice(), last].concat());
+        sender.shutdown();
+        receiver.shutdown();
+    }
+
+    #[tokio::test]
+    async fn lan_stream_v2_resumes_from_partial_checkpoint_and_detects_modifications() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let src_dir = tempdir().unwrap();
+        let output = tempdir().unwrap();
+        let src_path = src_dir.path().join("movie.bin");
+        let chunk_len = STREAM_CHUNK_SIZE as usize;
+        let mut payload = vec![0u8; chunk_len * 2 + 123_456];
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte = ((i.wrapping_mul(37)) % 251) as u8;
+        }
+        fs::write(&src_path, &payload).unwrap();
+
+        let (sender, mut send_events) = VeloceEndpoint::bind(loopback_opts("Phone")).await.unwrap();
+        let (receiver, mut receive_events) =
+            VeloceEndpoint::bind(loopback_opts("Laptop")).await.unwrap();
+
+        // 1. Seed a valid partial checkpoint (1 verified chunk) on the receiver, simulating
+        //    an interrupted previous streaming session from this sender.
+        {
+            let mut key_hasher = blake3::Hasher::new();
+            key_hasher.update(b"veloce-stream-resume-v2");
+            key_hasher.update(sender.node_id().as_bytes());
+            key_hasher.update(&("movie.bin".len() as u64).to_le_bytes());
+            key_hasher.update(b"movie.bin");
+            key_hasher.update(&(payload.len() as u64).to_le_bytes());
+            let key = hex::encode(&key_hasher.finalize().as_bytes()[..8]);
+
+            fs::write(
+                output.path().join(format!(".veloce-stream-{key}.part")),
+                &payload[..chunk_len],
+            )
+            .unwrap();
+            let chunk0_hash = blake3::hash(&payload[..chunk_len]);
+            let mut chain_hasher = blake3::Hasher::new();
+            chain_hasher.update(b"veloce-stream-chain-v2");
+            chain_hasher.update(&[0u8; 32]);
+            chain_hasher.update(chunk0_hash.as_bytes());
+            let chain = *chain_hasher.finalize().as_bytes();
+
+            let mut state_buf = [0u8; 40];
+            state_buf[..4].copy_from_slice(b"VLS2");
+            state_buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+            state_buf[8..40].copy_from_slice(&chain);
+            fs::write(
+                output.path().join(format!(".veloce-stream-{key}.state")),
+                state_buf,
+            )
+            .unwrap();
+        }
+
+        // 2. Stream the same file: must verify prefix chain and skip chunk 0 automatically.
+        let conn = sender
+            .connect_streaming_peer(receiver.node_id(), &[receiver.listen_addr()])
+            .await
+            .unwrap()
+            .expect("streaming v2 supported");
+        let offer = StreamOffer::new(
+            "Phone".into(),
+            vec![StreamFile {
+                relative_path: "movie.bin".into(),
+                size: payload.len() as u64,
+            }],
+        )
+        .unwrap();
+        let id = offer.transfer_id();
+        sender
+            .start_stream(
+                conn,
+                offer,
+                vec![StreamInput {
+                    file: fs::File::open(&src_path).unwrap(),
+                    offset: 0,
+                    verify_eof: true,
+                }],
+            )
+            .unwrap();
+
+        let incoming = timeout(Duration::from_secs(5), receive_events.incoming_offers.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        incoming
+            .responder
+            .send(IncomingOfferDecision::Accept {
+                output_dir: output.path().to_path_buf(),
+            })
+            .unwrap();
+
+        let first_progress = timeout(Duration::from_secs(5), send_events.progress_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_progress.chunks_verified, 1);
+        assert_eq!(first_progress.speed_bytes_per_sec, 0.0);
+
+        let outcome = timeout(Duration::from_secs(5), send_events.outcomes_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, EndpointSessionOutcome::Completed {
+            transfer_id, summary, ..
+        } if transfer_id == id && summary.total_bytes == payload.len() as u64));
+        assert_eq!(fs::read(output.path().join("movie.bin")).unwrap(), payload);
+
+        // 3. Re-sending when `movie.bin` already exists publishes as `movie (1).bin` without clobbering,
+        //    and if chunk 0 differs from a stale checkpoint, the hash mismatch restarts cleanly from 0.
+        payload[0] ^= 0xFF;
+        fs::write(&src_path, &payload).unwrap();
+        let conn2 = sender
+            .connect_streaming_peer(receiver.node_id(), &[receiver.listen_addr()])
+            .await
+            .unwrap()
+            .expect("streaming v2 supported");
+        let offer2 = StreamOffer::new(
+            "Phone".into(),
+            vec![StreamFile {
+                relative_path: "movie.bin".into(),
+                size: payload.len() as u64,
+            }],
+        )
+        .unwrap();
+        sender
+            .start_stream(
+                conn2,
+                offer2,
+                vec![StreamInput {
+                    file: fs::File::open(&src_path).unwrap(),
+                    offset: 0,
+                    verify_eof: true,
+                }],
+            )
+            .unwrap();
+        let incoming2 = timeout(Duration::from_secs(5), receive_events.incoming_offers.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        incoming2
+            .responder
+            .send(IncomingOfferDecision::Accept {
+                output_dir: output.path().to_path_buf(),
+            })
+            .unwrap();
+        let outcome2 = timeout(Duration::from_secs(5), send_events.outcomes_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome2, EndpointSessionOutcome::Completed { .. }));
+        assert_eq!(
+            fs::read(output.path().join("movie (1).bin")).unwrap(),
+            payload
+        );
+
+        sender.shutdown();
+        receiver.shutdown();
+    }
+
+    #[tokio::test]
+    async fn lan_stream_aborts_when_source_exceeds_reported_size() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let src_dir = tempdir().unwrap();
+        let output = tempdir().unwrap();
+        let src_path = src_dir.path().join("underreported.bin");
+        fs::write(&src_path, vec![0x42u8; 4096]).unwrap();
+
+        let (sender, mut send_events) = VeloceEndpoint::bind(loopback_opts("Phone")).await.unwrap();
+        let (receiver, mut receive_events) =
+            VeloceEndpoint::bind(loopback_opts("Laptop")).await.unwrap();
+        let conn = sender
+            .connect_streaming_peer(receiver.node_id(), &[receiver.listen_addr()])
+            .await
+            .unwrap()
+            .expect("streaming supported");
+        let offer = StreamOffer::new(
+            "Phone".into(),
+            vec![StreamFile {
+                relative_path: "underreported.bin".into(),
+                size: 1024, // Under-reported by 3072 bytes!
+            }],
+        )
+        .unwrap();
+        sender
+            .start_stream(
+                conn,
+                offer,
+                vec![StreamInput {
+                    file: fs::File::open(&src_path).unwrap(),
+                    offset: 0,
+                    verify_eof: true,
+                }],
+            )
+            .unwrap();
+
+        let incoming = timeout(Duration::from_secs(5), receive_events.incoming_offers.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        incoming
+            .responder
+            .send(IncomingOfferDecision::Accept {
+                output_dir: output.path().to_path_buf(),
+            })
+            .unwrap();
+
+        let outcome = timeout(Duration::from_secs(5), send_events.outcomes_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, EndpointSessionOutcome::Failed { .. }));
+        assert!(!output.path().join("underreported.bin").exists());
+
         sender.shutdown();
         receiver.shutdown();
     }

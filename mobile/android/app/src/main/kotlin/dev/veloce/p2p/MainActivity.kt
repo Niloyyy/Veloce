@@ -32,6 +32,18 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class MainActivity : FlutterActivity() {
+    companion object {
+        @Volatile
+        var isForeground: Boolean = false
+            private set
+
+        private const val PREFS_PENDING_INSTALL = "veloce_pending_install"
+        private const val KEY_INSTALL_SOURCE = "source"
+        private const val KEY_INSTALL_IS_BUNDLE = "is_bundle"
+        private const val KEY_INSTALL_TIMESTAMP = "timestamp_ms"
+        private const val PENDING_INSTALL_TTL_MS = 2L * 60L * 1000L
+    }
+
     private val channelName = "dev.veloce.p2p/platform"
     private val requestCodePickFolder = 4091
     private val requestCodeAllowInstall = 4092
@@ -204,16 +216,65 @@ class MainActivity : FlutterActivity() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
                 !packageManager.canRequestPackageInstalls()
             ) {
+                savePendingInstallForRestart(request.source, request.isBundle)
                 startActivityForResult(
                     Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.fromParts("package", packageName, null)),
                     requestCodeAllowInstall,
                 )
             } else {
+                clearPendingInstallForRestart()
                 installPendingApp(request)
             }
         } catch (_: Exception) {
+            clearPendingInstallForRestart()
             pendingAppInstall = null
             request.result.error("app_install", "Could not open Android's app install settings.", null)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        isForeground = true
+        resumePendingInstallAfterPermissionRestart()
+    }
+
+    override fun onPause() {
+        isForeground = false
+        super.onPause()
+    }
+
+    private fun savePendingInstallForRestart(source: String, isBundle: Boolean) {
+        getSharedPreferences(PREFS_PENDING_INSTALL, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_INSTALL_SOURCE, source)
+            .putBoolean(KEY_INSTALL_IS_BUNDLE, isBundle)
+            .putLong(KEY_INSTALL_TIMESTAMP, System.currentTimeMillis())
+            .apply()
+    }
+
+    private fun clearPendingInstallForRestart() {
+        getSharedPreferences(PREFS_PENDING_INSTALL, Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .apply()
+    }
+
+    private fun resumePendingInstallAfterPermissionRestart() {
+        if (pendingAppInstall != null) return
+        val prefs = getSharedPreferences(PREFS_PENDING_INSTALL, Context.MODE_PRIVATE)
+        val source = prefs.getString(KEY_INSTALL_SOURCE, null) ?: return
+        val isBundle = prefs.getBoolean(KEY_INSTALL_IS_BUNDLE, false)
+        val savedAt = prefs.getLong(KEY_INSTALL_TIMESTAMP, 0L)
+        val isFresh = System.currentTimeMillis() - savedAt in 0..PENDING_INSTALL_TTL_MS
+        if (!isFresh) {
+            clearPendingInstallForRestart()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {
+            clearPendingInstallForRestart()
+            ioExecutor.execute {
+                runCatching { appPackages.install(source, isBundle) }
+            }
         }
     }
 
@@ -360,6 +421,7 @@ class MainActivity : FlutterActivity() {
             return
         }
         if (requestCode == requestCodeAllowInstall) {
+            clearPendingInstallForRestart()
             val request = pendingAppInstall ?: return
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {
                 installPendingApp(request)

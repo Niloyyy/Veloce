@@ -114,7 +114,12 @@ export function App() {
     Map<string, Extract<EngineEvent, { type: "TransferProgress" }>>
   >(new Map());
   const progressRafRef = useRef<number | null>(null);
+  const pendingOffersRef = useRef<IncomingOfferEvent[]>([]);
   const persistedHistoryRef = useRef<TransferRecord[]>([]);
+
+  useEffect(() => {
+    pendingOffersRef.current = pendingOffers;
+  }, [pendingOffers]);
 
   useEffect(() => {
     trustedPeersRef.current = settings.trustedPeers;
@@ -206,6 +211,9 @@ export function App() {
         if (isTrusted && destDir) {
           void acceptIncomingOffer(evt, destDir);
         } else {
+          if (!pendingOffersRef.current.some((offer) => offer.transferId === evt.transferId)) {
+            pendingOffersRef.current = [...pendingOffersRef.current, evt];
+          }
           setPendingOffers((prev) =>
             prev.some((offer) => offer.transferId === evt.transferId) ? prev : [...prev, evt],
           );
@@ -234,7 +242,12 @@ export function App() {
               const next = { ...prev };
               for (const p of batch) {
                 const existing = next[p.transferId];
-                if (existing && p.transferId.startsWith("stream-") && existing.status !== "active") {
+                if (
+                  existing &&
+                  (existing.status === "paused" ||
+                    existing.status === "cancelled" ||
+                    (p.transferId.startsWith("stream-") && existing.status !== "active"))
+                ) {
                   continue;
                 }
                 const initialSkipped =
@@ -333,7 +346,7 @@ export function App() {
               etaSeconds: 0,
               elapsedMs: evt.elapsedMs > 0 ? evt.elapsedMs : existing?.elapsedMs,
               connectionType: existing?.connectionType ?? "LAN",
-              outputPaths: evt.outputPaths,
+              outputPaths: isReceivedTextClip ? [] : evt.outputPaths,
               textContent: existing?.textContent,
             },
           };
@@ -342,11 +355,20 @@ export function App() {
         if (isReceivedTextClip) {
           const clipPath = evt.outputPaths[0];
           const tid = evt.transferId;
+          const fallbackPaths = evt.outputPaths;
           void window.veloce?.readTextClip(clipPath).then((content) => {
-            if (content == null) return;
             setTransfers((prev) => {
               const existing = prev[tid];
               if (!existing) return prev;
+              if (content == null) {
+                return {
+                  ...prev,
+                  [tid]: {
+                    ...existing,
+                    outputPaths: fallbackPaths,
+                  },
+                };
+              }
               return {
                 ...prev,
                 [tid]: {
@@ -357,15 +379,39 @@ export function App() {
                 },
               };
             });
-          }).catch((err: unknown) => setBannerError(humanizeError(err)));
+          }).catch((err: unknown) => {
+            setBannerError(humanizeError(err));
+            setTransfers((prev) => {
+              const existing = prev[tid];
+              if (!existing) return prev;
+              return {
+                ...prev,
+                [tid]: {
+                  ...existing,
+                  outputPaths: fallbackPaths,
+                },
+              };
+            });
+          });
         }
         break;
       }
-      case "TransferFailed":
+      case "TransferFailed": {
         pendingProgressRef.current.delete(evt.transferId);
-        setPendingOffers((prev) => prev.filter((offer) => offer.transferId !== evt.transferId));
+        const wasPendingOffer = pendingOffersRef.current.some(
+          (offer) => offer.transferId === evt.transferId,
+        );
+        if (wasPendingOffer) {
+          pendingOffersRef.current = pendingOffersRef.current.filter(
+            (offer) => offer.transferId !== evt.transferId,
+          );
+          setPendingOffers((prev) => prev.filter((offer) => offer.transferId !== evt.transferId));
+        }
         setTransfers((prev) => {
           const existing = prev[evt.transferId];
+          if (wasPendingOffer && !existing) {
+            return prev;
+          }
           const isCancel = evt.error.toLowerCase().includes("cancel");
           const friendly = humanizeError(evt.error);
           return {
@@ -389,6 +435,7 @@ export function App() {
           };
         });
         break;
+      }
     }
   }, [acceptIncomingOffer]);
 
@@ -700,6 +747,9 @@ export function App() {
   const handleAcceptOffer = async (trustSender = false) => {
     if (!pendingOffer || !outputDir) return;
     const offer = pendingOffer;
+    pendingOffersRef.current = pendingOffersRef.current.filter(
+      (item) => item.transferId !== offer.transferId,
+    );
     setPendingOffers((prev) => prev.filter((item) => item.transferId !== offer.transferId));
     if (
       trustSender &&
@@ -717,6 +767,9 @@ export function App() {
   const handleRejectOffer = async () => {
     if (!pendingOffer) return;
     const offer = pendingOffer;
+    pendingOffersRef.current = pendingOffersRef.current.filter(
+      (item) => item.transferId !== offer.transferId,
+    );
     setPendingOffers((prev) => prev.filter((item) => item.transferId !== offer.transferId));
     try {
       await window.veloce?.rejectIncoming({ transferId: offer.transferId });

@@ -16,6 +16,29 @@ static MOBILE_ENGINE: RwLock<Option<MobileState>> = RwLock::new(None);
 struct MobileState {
     engine: Arc<VeloceEngine>,
     default_download_dir: String,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    staging_cache_dir: String,
+}
+
+fn resolve_staging_cache_dir(identity_key_path: Option<&str>, download_dir: &str) -> String {
+    if let Some(key_path) = identity_key_path {
+        if let Some(app_root) = std::path::Path::new(key_path)
+            .parent()
+            .and_then(|parent| parent.parent())
+        {
+            let cache_root = app_root.join("cache");
+            if cache_root.is_dir() {
+                return cache_root
+                    .join("veloce-staging")
+                    .to_string_lossy()
+                    .into_owned();
+            }
+        }
+    }
+    std::path::Path::new(download_dir)
+        .join(".veloce-staging")
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Mobile-exposed transfer tuning profile (`Desktop` vs `Mobile` bounded-memory mode).
@@ -363,6 +386,14 @@ pub async fn init_mobile_engine(
     // Shut down any previous instance cleanly when re-initializing (e.g. after settings change).
     shutdown();
 
+    let staging_cache_dir =
+        resolve_staging_cache_dir(identity_key_path.as_deref(), &download_dir);
+    #[cfg(target_os = "android")]
+    crate::android_documents::cleanup_stale_staging_dirs(&[
+        std::path::Path::new(&staging_cache_dir),
+        std::path::Path::new(&download_dir),
+    ]);
+
     let engine = VeloceEngine::init(EngineConfigDto {
         device_name,
         bind_addr: None,
@@ -389,6 +420,7 @@ pub async fn init_mobile_engine(
     *MOBILE_ENGINE.write().expect("mobile engine lock poisoned") = Some(MobileState {
         engine,
         default_download_dir: download_dir,
+        staging_cache_dir,
     });
     Ok(info)
 }
@@ -400,6 +432,14 @@ pub async fn subscribe_events(sink: StreamSink<MobileEngineEvent>) -> Result<(),
     loop {
         match rx.recv().await {
             Ok(evt) => {
+                #[cfg(target_os = "android")]
+                match &evt {
+                    EngineEvent::TransferCompleted { transfer_id, .. }
+                    | EngineEvent::TransferFailed { transfer_id, .. } => {
+                        crate::android_documents::release_staged_session(transfer_id, false);
+                    }
+                    _ => {}
+                }
                 if sink.add(MobileEngineEvent::from(evt)).is_err() {
                     break;
                 }
@@ -426,7 +466,7 @@ pub async fn start_session(
         paths,
         target_peer_node_id,
         relay_hints,
-        std::path::Path::new(&state.default_download_dir),
+        std::path::Path::new(&state.staging_cache_dir),
     )
     .await
     .map(MobileStartSessionResult::from);
@@ -532,12 +572,16 @@ pub async fn resume_transfer(transfer_id: String) -> Result<bool, String> {
 #[frb(sync)]
 pub fn cancel_transfer(transfer_id: String) -> Result<bool, String> {
     let state = active_state()?;
+    #[cfg(target_os = "android")]
+    crate::android_documents::release_staged_session(&transfer_id, true);
     Ok(state.engine.cancel_transfer(&transfer_id))
 }
 
 /// Cleanly shuts down the QUIC endpoint, mDNS daemon, and background tasks.
 #[frb(sync)]
 pub fn shutdown() {
+    #[cfg(target_os = "android")]
+    crate::android_documents::clear_all_staged_sessions();
     if let Some(state) = MOBILE_ENGINE
         .write()
         .expect("mobile engine lock poisoned")

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:veloce_mobile/main.dart';
 import 'package:veloce_mobile/src/models/veloce_models.dart';
 import 'package:veloce_mobile/src/screens/send_tab.dart';
 import 'package:veloce_mobile/src/services/platform_service.dart';
@@ -917,4 +918,129 @@ void main() {
     expect(ctrl.selectedPaths, isEmpty);
     ctrl.dispose();
   });
+
+  testWidgets('VeloceMobileApp displays IncomingOfferSheet and queues concurrent offers',
+      (tester) async {
+    final fake = FakeRustBridge();
+    final ctrl = VeloceController(bridge: fake, enableWakelock: false);
+    addTearDown(ctrl.dispose);
+
+    await tester.pumpWidget(VeloceMobileApp(controller: ctrl));
+    await tester.pumpAndSettle();
+
+    ctrl.handleEngineEvent(const AppEventIncomingOffer(
+      transferId: 'stream-offer-1',
+      senderNodeId: 'sender-a',
+      senderShortId: 'sendera1',
+      senderName: 'Pixel 9',
+      fileCount: 1,
+      totalSize: 2048,
+      files: [AppFileSummary(relativePath: 'video.mp4', size: 2048)],
+      connectionType: 'LAN',
+    ));
+    ctrl.handleEngineEvent(const AppEventIncomingOffer(
+      transferId: 'stream-offer-2',
+      senderNodeId: 'sender-b',
+      senderShortId: 'senderb1',
+      senderName: 'MacBook Air',
+      fileCount: 1,
+      totalSize: 4096,
+      files: [AppFileSummary(relativePath: 'archive.zip', size: 4096)],
+      connectionType: 'LAN',
+    ));
+
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Pixel 9'), findsWidgets);
+    expect(ctrl.pendingOffers.length, 2);
+
+    // If the second unaccepted offer disconnects before approval, dismiss cleanly without
+    // polluting transfers or setting an error banner.
+    ctrl.handleEngineEvent(const AppEventTransferFailed(
+      transferId: 'stream-offer-2',
+      direction: 'receive',
+      error: 'sender disconnected',
+    ));
+    await tester.pump();
+    expect(ctrl.pendingOffers.length, 1);
+    expect(ctrl.transfers, isEmpty);
+    expect(ctrl.actionError, isNull);
+  });
+
+  test('Android background lifecycle preserves active transfers while iOS auto-pauses', () {
+    final androidFake = FakeRustBridge();
+    final androidPlatform = _BackgroundPlatformService(supportsBackground: true);
+    final androidCtrl = VeloceController(
+      bridge: androidFake,
+      platformService: androidPlatform,
+      enableWakelock: false,
+    );
+    addTearDown(androidCtrl.dispose);
+
+    androidCtrl.handleEngineEvent(const AppEventTransferProgress(
+      transferId: 'stream-live',
+      direction: 'receive',
+      bytesTransferred: 1024,
+      totalBytes: 4096,
+      chunksVerified: 1,
+      totalChunks: 4,
+      speedBytesPerSec: 1024,
+      etaSeconds: 3,
+      elapsedMs: 1000,
+      connectionType: 'LAN',
+    ));
+    androidCtrl.didChangeAppLifecycleState(AppLifecycleState.paused);
+    expect(androidFake.pausedIds, isEmpty);
+
+    final iosFake = FakeRustBridge();
+    final iosPlatform = _BackgroundPlatformService(supportsBackground: false);
+    final iosCtrl = VeloceController(
+      bridge: iosFake,
+      platformService: iosPlatform,
+      enableWakelock: false,
+    );
+    addTearDown(iosCtrl.dispose);
+
+    iosCtrl.handleEngineEvent(const AppEventTransferProgress(
+      transferId: 'indexed-1',
+      direction: 'receive',
+      bytesTransferred: 1024,
+      totalBytes: 4096,
+      chunksVerified: 1,
+      totalChunks: 4,
+      speedBytesPerSec: 1024,
+      etaSeconds: 3,
+      elapsedMs: 1000,
+      connectionType: 'LAN',
+    ));
+    iosCtrl.didChangeAppLifecycleState(AppLifecycleState.paused);
+    expect(iosFake.pausedIds, ['indexed-1']);
+
+    // Stale in-flight progress must not reactivate a paused indexed transfer.
+    iosCtrl.handleEngineEvent(const AppEventTransferPaused(
+      transferId: 'indexed-1',
+      direction: 'receive',
+    ));
+    iosCtrl.handleEngineEvent(const AppEventTransferProgress(
+      transferId: 'indexed-1',
+      direction: 'receive',
+      bytesTransferred: 2048,
+      totalBytes: 4096,
+      chunksVerified: 2,
+      totalChunks: 4,
+      speedBytesPerSec: 1024,
+      etaSeconds: 2,
+      elapsedMs: 1200,
+      connectionType: 'LAN',
+    ));
+    expect(iosCtrl.transfers.single.status, TransferStatus.paused);
+  });
+}
+
+class _BackgroundPlatformService extends RecordingPlatformService {
+  _BackgroundPlatformService({required this.supportsBackground});
+
+  final bool supportsBackground;
+
+  @override
+  bool get supportsBackgroundTransferService => supportsBackground;
 }

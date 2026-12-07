@@ -97,17 +97,34 @@ class _SendTabState extends State<SendTab> {
         context: context,
         showDragHandle: true,
         useSafeArea: true,
-        builder: (sheetContext) => ListView.builder(
-          itemCount: apps.length,
-          itemBuilder: (context, index) {
-            final app = apps[index];
-            return ListTile(
-              leading: const Icon(Icons.android_rounded),
-              title: Text(app.label),
-              subtitle: Text(app.packageName),
-              onTap: () => Navigator.pop(sheetContext, app),
-            );
-          },
+        builder: (sheetContext) => Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: Text(
+                'Split apps (.apks) include splits for this device and install best on devices with the same Android architecture.',
+                style: Theme.of(sheetContext).textTheme.bodySmall?.copyWith(
+                      color: Theme.of(sheetContext).colorScheme.onSurfaceVariant,
+                    ),
+              ),
+            ),
+            const Divider(height: 1),
+            Flexible(
+              child: ListView.builder(
+                itemCount: apps.length,
+                itemBuilder: (context, index) {
+                  final app = apps[index];
+                  return ListTile(
+                    leading: const Icon(Icons.android_rounded),
+                    title: Text(app.label),
+                    subtitle: Text(app.packageName),
+                    onTap: () => Navigator.pop(sheetContext, app),
+                  );
+                },
+              ),
+            ),
+          ],
         ),
       );
       if (selected != null && mounted) await controller.stageApp(selected);

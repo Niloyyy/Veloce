@@ -17,7 +17,7 @@ internal class SendDocuments(private val resolver: ContentResolver) {
             data.data?.let { add(it) }
         }
         return uris.distinct().map { uri ->
-            mapOf("uri" to uri.toString(), "name" to details(uri).first)
+            mapOf("uri" to uri.toString(), "name" to displayName(uri))
         }
     }
 
@@ -27,13 +27,17 @@ internal class SendDocuments(private val resolver: ContentResolver) {
         try {
             for (value in uris) {
                 val uri = Uri.parse(value)
-                val (name, reportedSize) = details(uri)
+                val name = displayName(uri)
                 val asset = checkNotNull(resolver.openAssetFileDescriptor(uri, "r")) {
                     "Could not open $name."
                 }
                 asset.use {
-                    val length = it.length.takeIf { size -> size >= 0 } ?: reportedSize
+                    // Only trust AssetFileDescriptor.length (exact asset subrange or kernel fstat size).
+                    // Virtual/pipe providers return UNKNOWN_LENGTH (-1) and their OpenableColumns.SIZE
+                    // hint can be inaccurate, so pass -1 to read to true EOF instead of risking truncation.
+                    val length = it.length.takeIf { size -> size >= 0L } ?: -1L
                     val offset = it.startOffset
+                    check(offset >= 0L) { "Unsupported offset for $name." }
                     val fd = it.parcelFileDescriptor.detachFd()
                     val id = try {
                         registerDocument(fd, offset, length)
@@ -41,6 +45,7 @@ internal class SendDocuments(private val resolver: ContentResolver) {
                         ParcelFileDescriptor.adoptFd(fd).close()
                         throw IllegalStateException("Could not open the native document reader.", error)
                     }
+                    check(id > 0L) { "Could not register $name for transfer." }
                     references.add("veloce-document:$id/$name")
                 }
             }
@@ -58,23 +63,21 @@ internal class SendDocuments(private val resolver: ContentResolver) {
         }
     }
 
-    private fun details(uri: Uri): Pair<String, Long> {
+    private fun displayName(uri: Uri): String {
         resolver.query(
             uri,
-            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+            arrayOf(OpenableColumns.DISPLAY_NAME),
             null,
             null,
             null,
         )?.use { cursor ->
             if (cursor.moveToFirst()) {
                 val nameColumn = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                val sizeColumn = cursor.getColumnIndex(OpenableColumns.SIZE)
                 val name = if (nameColumn >= 0) cursor.getString(nameColumn) else null
-                val size = if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) cursor.getLong(sizeColumn) else -1
-                return (name?.takeIf { it.isNotBlank() } ?: "file") to size
+                return name?.takeIf { it.isNotBlank() } ?: "file"
             }
         }
-        return "file" to -1
+        return "file"
     }
 
     private fun ensureNativeLibrary() {

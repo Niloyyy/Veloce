@@ -36,7 +36,7 @@ class _IncomingOfferSheetState extends State<IncomingOfferSheet> {
         isTextClipPath(offer.files.first.relativePath);
 
     return SafeArea(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
         child: Column(
           mainAxisSize: MainAxisSize.min,
