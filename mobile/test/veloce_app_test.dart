@@ -799,7 +799,12 @@ void main() {
         outputPaths: [clipFile.path],
       ),
     );
-    await Future<void>.delayed(const Duration(milliseconds: 50));
+    for (var i = 0; i < 40; i++) {
+      if (ctrl.transfers.firstWhere((t) => t.transferId == 'offer2').textContent != null) {
+        break;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+    }
 
     final receivedClip = ctrl.transfers.firstWhere((t) => t.transferId == 'offer2');
     expect(receivedClip.textContent, 'https://veloce.dev/demo');
