@@ -2,6 +2,25 @@
 
 All notable changes to Veloce are documented in this file.
 
+## [0.1.5] - 2026-12-09
+
+### Added
+- **Direct Zero-Copy Android LAN Streaming (`veloce-stream/2`) with BLAKE3 Resume:**
+  - Streams large Android files directly from picked document descriptors over QUIC without duplicating files into app cache first, using an 8-chunk read-ahead/write-behind disk pipeline and BLAKE3-hash-chained partial checkpoints (`.veloce-stream-*.part` + `.state`) so interrupted transfers automatically resume missing chunks on reconnect while staying backward-compatible with `veloce-stream/1`.
+- **Direct Android App Transfer & Install (`.apk` & Split `.apks` Bundles):**
+  - Pick installed Android apps from the Send tab (automatically bundling split APKs into `.apks`), transfer them directly, and install received `.apk` / `.apks` packages from Transfers with `PackageInstaller` sessions, support for standard DEFLATE-compressed `.apks` bundles, bounded cache pruning, Android 14/15 Background Activity Launch confirmation notifications, and Android 11+ permission-restart recovery.
+- **OS Share Sheet ("Share with Veloce") Across Android & Desktop:**
+  - Registered Android `ACTION_SEND` / `ACTION_SEND_MULTIPLE` intent filters so files, media, and links shared from Gallery, Chrome, or other apps stage directly into Veloce's Send tab and zero-copy streaming pipeline.
+  - Added Desktop single-instance file/folder argument forwarding, macOS `open-file` / `open-url` handling, `veloce://` deep-link intake, Linux `.desktop` MIME associations (*Open With Veloce*), and a quick **Send Files…** action in the system tray menu.
+- **Auto-Resume on Network Reconnect:**
+  - Extended in-flight global/indexed reconnect backoff to ~48.5 seconds with instant mDNS peer-rediscovery wake-up and immediate Pause/Cancel interruption across direct and relay dial loops.
+  - Added automatic recovery in `VeloceEngine`, Mobile, and Desktop when Wi-Fi/`online` returns or a peer reappears on LAN—resuming verified chunk checkpoints automatically without overriding explicit user Pause or Cancel.
+
+### Fixed
+- Serialized concurrent `ChunkAssembler` resume checkpoint writes to prevent `.state.tmp` rename races across parallel workers.
+- Fixed Mobile incoming offer modal mounting above `MaterialApp` (using a `NavigatorState` key), added concurrent incoming offer queuing, and fixed `IncomingOfferSheet` vertical overflow on compact viewports.
+- Prevented Android backgrounding from auto-pausing active receive transfers (keeping `VeloceTransferService` active), excluded paused intervals from streaming speed/ETA timers, prevented silent truncation when document providers misreport `OpenableColumns.SIZE`, validated JNI document descriptors/offsets, switched streamed publish to cross-filesystem safe `O_CREAT | O_EXCL` + atomic `rename`, staged legacy/global Android documents in internal `cache/veloce-staging` with startup orphan cleanup, and streamlined Desktop/Mobile UI event handling.
+
 ## [0.1.4] - 2026-11-27
 
 ### Added
