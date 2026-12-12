@@ -298,6 +298,10 @@ impl VeloceEndpoint {
         &self.device_name
     }
 
+    pub fn override_lan_addrs(&self) -> &[IpAddr] {
+        &self.override_lan_addrs
+    }
+
     pub fn profile(&self) -> TransferProfile {
         self.profile
     }

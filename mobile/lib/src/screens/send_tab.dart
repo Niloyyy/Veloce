@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -10,6 +11,7 @@ import '../models/veloce_models.dart';
 import '../services/platform_service.dart';
 import '../state/veloce_controller.dart';
 import '../utils/formatters.dart';
+import '../widgets/web_drop_card.dart';
 
 class SendTab extends StatefulWidget {
   const SendTab({
@@ -27,8 +29,10 @@ class SendTab extends StatefulWidget {
 
 class _SendTabState extends State<SendTab> {
   final TextEditingController _quickTextController = TextEditingController();
+  final TextEditingController _webPinController = TextEditingController();
   bool _textExpanded = false;
   bool _pickingApp = false;
+  bool _useWebPin = false;
 
   @override
   void initState() {
@@ -62,6 +66,7 @@ class _SendTabState extends State<SendTab> {
   void dispose() {
     widget.controller.removeListener(_syncSharedDraftText);
     _quickTextController.dispose();
+    _webPinController.dispose();
     super.dispose();
   }
 
@@ -175,6 +180,34 @@ class _SendTabState extends State<SendTab> {
     await widget.controller.startSession(paths);
   }
 
+  void _toggleWebPin(bool enabled) {
+    setState(() {
+      _useWebPin = enabled;
+      if (enabled && _webPinController.text.trim().isEmpty) {
+        _webPinController.text = (1000 + Random().nextInt(9000)).toString();
+      }
+    });
+  }
+
+  Future<void> _startBrowserLink() async {
+    var paths = widget.controller.selectedPaths;
+    final text = _quickTextController.text.trim();
+    if (paths.isEmpty && text.isEmpty) {
+      final picked = await _pickPaths();
+      if (picked.isEmpty) return;
+      widget.controller.addSelectedPaths(picked);
+      paths = widget.controller.selectedPaths;
+    }
+    final pin = _useWebPin && _webPinController.text.trim().isNotEmpty
+        ? _webPinController.text.trim()
+        : null;
+    await widget.controller.startWebSend(
+      paths: paths,
+      text: text.isNotEmpty ? text : null,
+      pin: pin,
+    );
+  }
+
   Future<void> _sendToLanPeer(AppPeer peer) async {
     var paths = widget.controller.selectedPaths;
     if (paths.isEmpty) {
@@ -228,6 +261,7 @@ class _SendTabState extends State<SendTab> {
     final ctrl = widget.controller;
     final selected = ctrl.selectedPaths;
     final session = ctrl.activeSession;
+    final webDrop = ctrl.activeWebDrop;
     final hasRelay = ctrl.settings.relayHost.trim().isNotEmpty;
     final hasQuickText = _quickTextController.text.trim().isNotEmpty;
     final scheme = Theme.of(context).colorScheme;
@@ -403,10 +437,14 @@ class _SendTabState extends State<SendTab> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Text(
-              'Nearby Devices',
-              style: Theme.of(context).textTheme.titleSmall,
+            Expanded(
+              child: Text(
+                'Nearby Devices',
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.titleSmall,
+              ),
             ),
+            const SizedBox(width: 8),
             Text(
               ctrl.peers.isNotEmpty
                   ? '${ctrl.peers.length} on your Wi-Fi'
@@ -529,6 +567,93 @@ class _SendTabState extends State<SendTab> {
                 );
               },
             ),
+        const SizedBox(height: 12),
+        if (webDrop != null && webDrop.isSend)
+          WebDropCard(
+            info: webDrop,
+            onStop: ctrl.stopWebDrop,
+          )
+        else
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.link_rounded, size: 19, color: Color(0xFF10B981)),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Browser Link (No App Needed)',
+                          style: Theme.of(context).textTheme.titleSmall,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    'Share with any phone or computer on your Wi-Fi or Hotspot — they just scan a QR or open a link in their browser.',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      SizedBox(
+                        height: 32,
+                        child: Switch(
+                          value: _useWebPin,
+                          onChanged: ctrl.busy ? null : _toggleWebPin,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        'Protect with PIN',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                      if (_useWebPin) ...[
+                        const SizedBox(width: 10),
+                        SizedBox(
+                          width: 92,
+                          child: TextField(
+                            controller: _webPinController,
+                            keyboardType: TextInputType.number,
+                            maxLength: 8,
+                            decoration: const InputDecoration(
+                              counterText: '',
+                              isDense: true,
+                              hintText: '4-digit',
+                              contentPadding:
+                                  EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                              border: OutlineInputBorder(),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.tonalIcon(
+                      onPressed: ctrl.busy ? null : _startBrowserLink,
+                      icon: const Icon(Icons.qr_code_rounded, size: 18),
+                      label: Text(
+                        ctrl.busy
+                            ? 'Starting...'
+                            : selected.isNotEmpty
+                                ? 'Start Browser Link (${selected.length})'
+                                : hasQuickText
+                                    ? 'Share Text via Browser'
+                                    : 'Start Browser Link',
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         const SizedBox(height: 12),
         if (session != null)
           Card(

@@ -24,6 +24,7 @@ import type {
   ThemeId,
   TransferRecord,
   TrustedPeer,
+  WebDropInfo,
 } from "./types/veloce";
 import { formatTextClipLabel, isTextClipPath } from "./utils/textClip";
 import { nextThemeId, themeLabel } from "./utils/themes";
@@ -130,6 +131,7 @@ export function App() {
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
   const [outputDir, setOutputDir] = useState<string>("");
   const [activeSession, setActiveSession] = useState<StartSessionResult | null>(null);
+  const [activeWebDrop, setActiveWebDrop] = useState<WebDropInfo | null>(null);
   const [transfers, setTransfers] = useState<Record<string, TransferRecord>>(() =>
     loadSavedHistory(),
   );
@@ -314,7 +316,13 @@ export function App() {
                   transferId: p.transferId,
                   label:
                     existing?.label ??
-                    (p.direction === "send" ? "Sending files" : "Receiving files"),
+                    (p.transferId.startsWith("web-")
+                      ? p.direction === "send"
+                        ? "Browser download"
+                        : "Browser upload"
+                      : p.direction === "send"
+                        ? "Sending files"
+                        : "Receiving files"),
                   direction: p.direction,
                   status: "active",
                   bytesTransferred: p.bytesTransferred,
@@ -378,13 +386,28 @@ export function App() {
 
         setTransfers((prev) => {
           const existing = prev[evt.transferId];
+          const webSavedName =
+            evt.transferId.startsWith("web-") &&
+            evt.direction === "receive" &&
+            !isReceivedTextClip &&
+            evt.outputPaths.length === 1
+              ? evt.outputPaths[0].split(/[\\/]/).filter(Boolean).pop()
+              : undefined;
           return {
             ...prev,
             [evt.transferId]: {
               transferId: evt.transferId,
               label:
-                existing?.label ??
-                (evt.direction === "send" ? "Sent files" : "Received files"),
+                webSavedName
+                  ? `Browser upload • ${webSavedName}`
+                  : existing?.label ??
+                    (evt.transferId.startsWith("web-")
+                      ? evt.direction === "send"
+                        ? "Browser download"
+                        : "Browser upload"
+                      : evt.direction === "send"
+                        ? "Sent files"
+                        : "Received files"),
               direction: evt.direction,
               status: "completed",
               bytesTransferred: evt.totalBytes,
@@ -469,7 +492,7 @@ export function App() {
           const isCancel = evt.error.toLowerCase().includes("cancel");
           const lanSend = activeLanSendsRef.current.get(evt.transferId);
           activeLanSendsRef.current.delete(evt.transferId);
-          if (!isCancel && isTransientNetworkError(evt.error)) {
+          if (!isCancel && !evt.transferId.startsWith("web-") && isTransientNetworkError(evt.error)) {
             if (evt.direction === "receive") {
               interruptedReceivesRef.current.add(evt.transferId);
             } else if (evt.direction === "send" && lanSend && lanSend.attempts < 2) {
@@ -572,6 +595,58 @@ export function App() {
     }
   }, [activeSession]);
 
+  const handleStopWebDrop = useCallback(async () => {
+    if (!activeWebDrop) return;
+    setActiveWebDrop(null);
+    try {
+      await window.veloce?.stopWebDrop();
+    } catch (err) {
+      setBannerError(humanizeError(err));
+    }
+  }, [activeWebDrop]);
+
+  const handleStartWebSend = useCallback(
+    async (paths: string[], text?: string, pin?: string) => {
+      if (!window.veloce) return;
+      if (paths.length === 0 && !text?.trim()) return;
+      setBusy(true);
+      setBannerError(null);
+      try {
+        const info = await window.veloce.startWebSend({
+          paths,
+          text: text?.trim() || undefined,
+          pin: pin?.trim() || undefined,
+        });
+        setActiveWebDrop(info);
+      } catch (err) {
+        setBannerError(humanizeError(err));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [],
+  );
+
+  const handleStartWebReceive = useCallback(
+    async (pin?: string) => {
+      if (!window.veloce || !outputDir) return;
+      setBusy(true);
+      setBannerError(null);
+      try {
+        const info = await window.veloce.startWebReceive({
+          outputDir,
+          pin: pin?.trim() || undefined,
+        });
+        setActiveWebDrop(info);
+      } catch (err) {
+        setBannerError(humanizeError(err));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [outputDir],
+  );
+
   const handleAddSelectedPaths = useCallback(
     (incoming: string[]) => {
       const merged = new Set(selectedPaths);
@@ -581,9 +656,12 @@ export function App() {
       if (merged.size !== selectedPaths.length) {
         setSelectedPaths([...merged]);
         void handleStopSharing();
+        if (activeWebDrop?.mode === "send") {
+          void handleStopWebDrop();
+        }
       }
     },
-    [handleStopSharing, selectedPaths],
+    [activeWebDrop, handleStopSharing, handleStopWebDrop, selectedPaths],
   );
 
   const handleRemoveSelectedPath = useCallback(
@@ -592,15 +670,21 @@ export function App() {
       if (next.length !== selectedPaths.length) {
         setSelectedPaths(next);
         void handleStopSharing();
+        if (activeWebDrop?.mode === "send") {
+          void handleStopWebDrop();
+        }
       }
     },
-    [handleStopSharing, selectedPaths],
+    [activeWebDrop, handleStopSharing, handleStopWebDrop, selectedPaths],
   );
 
   const handleClearSelectedPaths = useCallback(() => {
     setSelectedPaths([]);
     void handleStopSharing();
-  }, [handleStopSharing]);
+    if (activeWebDrop?.mode === "send") {
+      void handleStopWebDrop();
+    }
+  }, [activeWebDrop, handleStopSharing, handleStopWebDrop]);
 
   const relayAddrs = settings.relayAddrs;
   const handleStartSession = useCallback(
@@ -811,6 +895,7 @@ export function App() {
       setOutputDir(result.settings.downloadDir);
       if (engineChanged) {
         setActiveSession(null);
+        setActiveWebDrop(null);
       }
       const refreshedPeers = await window.veloce.listLocalPeers();
       setPeers(refreshedPeers);
@@ -1093,6 +1178,7 @@ export function App() {
               selectedPaths={selectedPaths}
               trustedNodeIds={trustedNodeIds}
               activeSession={activeSession}
+              activeWebDrop={activeWebDrop}
               hasRelay={settings.relayAddrs.length > 0}
               busy={busy}
               incomingTextDraft={incomingTextDraft}
@@ -1101,6 +1187,9 @@ export function App() {
               onClearPaths={handleClearSelectedPaths}
               onStartSession={handleStartSession}
               onSendText={handleSendText}
+              onStartWebSend={handleStartWebSend}
+              onStopWebDrop={handleStopWebDrop}
+              onOpenUrl={handleOpenUrl}
               onToggleTrustPeer={handleToggleTrustPeer}
               onStopSharing={handleStopSharing}
             />
@@ -1108,10 +1197,14 @@ export function App() {
             <ReceiveView
               deviceName={status?.nodeInfo?.deviceName}
               outputDir={outputDir}
+              activeWebDrop={activeWebDrop}
               busy={busy}
               incomingTicketDraft={incomingTicketDraft}
               onChangeOutputDir={handleChooseOutputDir}
               onJoinSession={handleJoinSession}
+              onStartWebReceive={handleStartWebReceive}
+              onStopWebDrop={handleStopWebDrop}
+              onOpenUrl={handleOpenUrl}
             />
           )}
         </section>

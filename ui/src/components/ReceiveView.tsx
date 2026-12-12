@@ -4,33 +4,46 @@ import {
   Download,
   FolderOpen,
   Globe,
+  Link2,
+  Lock,
   Wifi,
   X,
 } from "lucide-react";
 import { memo, useEffect, useState } from "react";
-import type { TicketPreview } from "../types/veloce";
+import type { TicketPreview, WebDropInfo } from "../types/veloce";
 import { formatBytes } from "../utils/format";
+import { WebDropCard } from "./WebDropCard";
 
 interface ReceiveViewProps {
   deviceName?: string;
   outputDir: string;
+  activeWebDrop: WebDropInfo | null;
   busy: boolean;
   incomingTicketDraft?: { id: number; ticketCode: string } | null;
   onChangeOutputDir: () => void;
   onJoinSession: (ticketCode: string) => Promise<boolean>;
+  onStartWebReceive: (pin?: string) => Promise<void>;
+  onStopWebDrop: () => void;
+  onOpenUrl: (url: string) => void;
 }
 
 export const ReceiveView = memo(function ReceiveView({
   deviceName,
   outputDir,
+  activeWebDrop,
   busy,
   incomingTicketDraft,
   onChangeOutputDir,
   onJoinSession,
+  onStartWebReceive,
+  onStopWebDrop,
+  onOpenUrl,
 }: ReceiveViewProps) {
   const [ticketInput, setTicketInput] = useState("");
   const [preview, setPreview] = useState<TicketPreview | null>(null);
   const [parseError, setParseError] = useState<string | null>(null);
+  const [usePin, setUsePin] = useState(false);
+  const [webPin, setWebPin] = useState("");
 
   useEffect(() => {
     if (incomingTicketDraft && incomingTicketDraft.ticketCode.trim().length > 0) {
@@ -87,6 +100,18 @@ export const ReceiveView = memo(function ReceiveView({
       setTicketInput("");
       setPreview(null);
     }
+  };
+
+  const handleTogglePin = (checked: boolean) => {
+    setUsePin(checked);
+    if (checked && webPin.trim().length === 0) {
+      setWebPin(String(Math.floor(1000 + Math.random() * 9000)));
+    }
+  };
+
+  const handleStartBrowserDrop = async () => {
+    const pin = usePin && webPin.trim().length > 0 ? webPin.trim() : undefined;
+    await onStartWebReceive(pin);
   };
 
   return (
@@ -189,6 +214,63 @@ export const ReceiveView = memo(function ReceiveView({
           <span>{busy ? "Connecting..." : "Download Files"}</span>
         </button>
       </form>
+
+      {activeWebDrop?.mode === "receive" ? (
+        <WebDropCard
+          key={activeWebDrop.url}
+          info={activeWebDrop}
+          outputDir={outputDir}
+          onStop={onStopWebDrop}
+          onOpenUrl={onOpenUrl}
+        />
+      ) : (
+        <section className="panel web-drop-panel">
+          <div className="global-share-row">
+            <div className="global-share-copy">
+              <h3 className="panel-title-inline">
+                <Link2 size={16} className="accent-icon" />
+                <span>Receive from Any Browser (No App Needed)</span>
+              </h3>
+              <p className="muted-sm">
+                Open a temporary upload page on your Wi-Fi so any phone or laptop can drop files
+                or text straight into your save folder.
+              </p>
+              <div className="pin-inline-row">
+                <label className="pin-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={usePin}
+                    onChange={(e) => handleTogglePin(e.target.checked)}
+                  />
+                  <Lock size={12} />
+                  <span>Protect with PIN</span>
+                </label>
+                {usePin && (
+                  <input
+                    className="pin-input"
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={8}
+                    aria-label="Browser drop PIN"
+                    placeholder="4-digit PIN"
+                    value={webPin}
+                    onChange={(e) => setWebPin(e.target.value)}
+                  />
+                )}
+              </div>
+            </div>
+            <button
+              className="btn-secondary"
+              type="button"
+              disabled={busy || !outputDir}
+              onClick={handleStartBrowserDrop}
+            >
+              <Link2 size={15} />
+              <span>{busy ? "Starting..." : "Open Browser Drop"}</span>
+            </button>
+          </div>
+        </section>
+      )}
     </div>
   );
 });

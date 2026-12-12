@@ -30,6 +30,19 @@ enum Command {
         timeout_secs: u64,
         device_name: String,
     },
+    WebSend {
+        paths: Vec<String>,
+        text: Option<String>,
+        pin: Option<String>,
+        device_name: String,
+        no_qr: bool,
+    },
+    WebReceive {
+        output_dir: PathBuf,
+        pin: Option<String>,
+        device_name: String,
+        no_qr: bool,
+    },
     Help,
 }
 
@@ -391,6 +404,91 @@ where
                 device_name,
             })
         }
+        "web" => {
+            let Some(action) = iter.next() else {
+                return Err("veloce web requires a subcommand: `send` or `receive`".into());
+            };
+            match action.as_str() {
+                "send" => {
+                    let mut paths = Vec::new();
+                    let mut text = None;
+                    let mut pin = None;
+                    let mut device_name = default_device_name();
+                    let mut no_qr = false;
+
+                    while let Some(arg) = iter.next() {
+                        match arg.as_str() {
+                            "--text" | "-t" => {
+                                text = Some(iter.next().ok_or("missing value for --text")?);
+                            }
+                            "--pin" | "-p" => {
+                                pin = Some(iter.next().ok_or("missing value for --pin")?);
+                            }
+                            "--name" | "-n" => {
+                                device_name = iter.next().ok_or("missing value for --name")?;
+                            }
+                            "--no-qr" => no_qr = true,
+                            "--help" | "-h" => return Ok(Command::Help),
+                            other if other.starts_with('-') => {
+                                return Err(format!("unknown flag for web send: {other}"));
+                            }
+                            path => paths.push(path.to_string()),
+                        }
+                    }
+
+                    if paths.is_empty() && text.as_deref().is_none_or(|t| t.trim().is_empty()) {
+                        return Err(
+                            "veloce web send requires at least one path or --text <message>".into(),
+                        );
+                    }
+
+                    Ok(Command::WebSend {
+                        paths,
+                        text,
+                        pin,
+                        device_name,
+                        no_qr,
+                    })
+                }
+                "receive" | "recv" => {
+                    let mut output_dir = PathBuf::from(".");
+                    let mut pin = None;
+                    let mut device_name = default_device_name();
+                    let mut no_qr = false;
+
+                    while let Some(arg) = iter.next() {
+                        match arg.as_str() {
+                            "-o" | "--output" | "--out" => {
+                                output_dir =
+                                    PathBuf::from(iter.next().ok_or("missing value for --output")?);
+                            }
+                            "--pin" | "-p" => {
+                                pin = Some(iter.next().ok_or("missing value for --pin")?);
+                            }
+                            "--name" | "-n" => {
+                                device_name = iter.next().ok_or("missing value for --name")?;
+                            }
+                            "--no-qr" => no_qr = true,
+                            "--help" | "-h" => return Ok(Command::Help),
+                            other => {
+                                return Err(format!("unknown argument for web receive: {other}"));
+                            }
+                        }
+                    }
+
+                    Ok(Command::WebReceive {
+                        output_dir,
+                        pin,
+                        device_name,
+                        no_qr,
+                    })
+                }
+                "--help" | "-h" => Ok(Command::Help),
+                other => Err(format!(
+                    "unknown web subcommand '{other}' (expected `send` or `receive`)"
+                )),
+            }
+        }
         "--help" | "-h" | "help" => Ok(Command::Help),
         other => Err(format!("unknown command '{other}' (try `veloce --help`)")),
     }
@@ -402,6 +500,8 @@ fn print_help() {
     println!("USAGE:");
     println!("  veloce send <path...> [OPTIONS]");
     println!("  veloce receive <ticket> [-o <dir>] [OPTIONS]");
+    println!("  veloce web send [path...] [--text <msg>] [--pin <PIN>] [--no-qr]");
+    println!("  veloce web receive [-o <dir>] [--pin <PIN>] [--no-qr]");
     println!("  veloce peers [--timeout <secs>]");
     println!();
     println!("SEND OPTIONS:");
@@ -417,6 +517,12 @@ fn print_help() {
     println!("  --relay, -r <HOST:PORT>  Additional relay server hint");
     println!("  --streams, -s <N>        Parallel QUIC streams (default: 8)");
     println!("  --force-relay            Force end-to-end encrypted relay mode");
+    println!();
+    println!("WEB DROP OPTIONS (zero-install browser share over LAN / Wi-Fi):");
+    println!("  --text, -t <MESSAGE>     Share a text note or URL alongside or without files");
+    println!("  --pin, -p <PIN>          Protect the browser drop page with a PIN");
+    println!("  -o, --output <DIR>       Destination directory for `web receive` (default: .)");
+    println!("  --no-qr                  Skip printing terminal QR code");
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -764,6 +870,159 @@ async fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
             engine.shutdown();
             Ok(())
         }
+        Command::WebSend {
+            paths,
+            text,
+            pin,
+            device_name,
+            no_qr,
+        } => {
+            let engine = VeloceEngine::init(EngineConfigDto {
+                device_name,
+                bind_addr: None,
+                enable_mdns: Some(false),
+                ..Default::default()
+            })
+            .await?;
+
+            let mut events = engine.subscribe_events();
+            let drop_info = engine.start_web_send(paths, text, pin).await?;
+
+            println!("Veloce Browser Web Drop — Send Ready");
+            println!("  Open URL  : {}", drop_info.url);
+            for alt in &drop_info.alternate_urls {
+                println!("  Alt URL   : {alt}");
+            }
+            if let Some(ref p) = drop_info.pin {
+                println!("  PIN       : {p}");
+            }
+            println!(
+                "  Payload   : {} file(s), {}",
+                drop_info.file_count,
+                format_bytes(drop_info.total_size)
+            );
+            println!();
+            if !no_qr {
+                if let Ok(code) = QrCode::new(drop_info.url.as_bytes()) {
+                    let rendered = code
+                        .render::<unicode::Dense1x2>()
+                        .dark_color(unicode::Dense1x2::Light)
+                        .light_color(unicode::Dense1x2::Dark)
+                        .quiet_zone(true)
+                        .build();
+                    println!("{rendered}\n");
+                }
+            }
+            println!("Scan the QR code or open the URL in any browser on the same Wi-Fi (Ctrl-C to stop)...");
+
+            stream_web_drop_events(&mut events).await;
+            engine.shutdown();
+            Ok(())
+        }
+        Command::WebReceive {
+            output_dir,
+            pin,
+            device_name,
+            no_qr,
+        } => {
+            let engine = VeloceEngine::init(EngineConfigDto {
+                device_name,
+                bind_addr: None,
+                enable_mdns: Some(false),
+                ..Default::default()
+            })
+            .await?;
+
+            let mut events = engine.subscribe_events();
+            let drop_info = engine
+                .start_web_receive(output_dir.display().to_string(), pin)
+                .await?;
+
+            println!("Veloce Browser Web Drop — Receive Ready");
+            println!("  Open URL  : {}", drop_info.url);
+            for alt in &drop_info.alternate_urls {
+                println!("  Alt URL   : {alt}");
+            }
+            if let Some(ref p) = drop_info.pin {
+                println!("  PIN       : {p}");
+            }
+            println!("  Save Dir  : {}", output_dir.display());
+            println!();
+            if !no_qr {
+                if let Ok(code) = QrCode::new(drop_info.url.as_bytes()) {
+                    let rendered = code
+                        .render::<unicode::Dense1x2>()
+                        .dark_color(unicode::Dense1x2::Light)
+                        .light_color(unicode::Dense1x2::Dark)
+                        .quiet_zone(true)
+                        .build();
+                    println!("{rendered}\n");
+                }
+            }
+            println!("Scan the QR code or open the URL in any browser to upload files or text (Ctrl-C to stop)...");
+
+            stream_web_drop_events(&mut events).await;
+            engine.shutdown();
+            Ok(())
+        }
+    }
+}
+
+async fn stream_web_drop_events(events: &mut broadcast::Receiver<EngineEvent>) {
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                println!("\nStopping Browser Web Drop server...");
+                break;
+            }
+            evt = events.recv() => {
+                match evt {
+                    Ok(EngineEvent::TransferProgress {
+                        bytes_transferred,
+                        total_bytes,
+                        chunks_verified,
+                        total_chunks,
+                        speed_bytes_per_sec,
+                        eta_seconds,
+                        connection_type,
+                        ..
+                    }) => {
+                        render_progress_line(
+                            &connection_type,
+                            bytes_transferred,
+                            total_bytes,
+                            chunks_verified,
+                            total_chunks,
+                            speed_bytes_per_sec,
+                            eta_seconds,
+                        );
+                    }
+                    Ok(EngineEvent::TransferCompleted {
+                        direction,
+                        total_bytes,
+                        elapsed_ms,
+                        average_speed_bytes_per_sec,
+                        output_paths,
+                        ..
+                    }) => {
+                        println!(
+                            "\n[Web/{direction}] Completed {} in {:.2}s (avg {})",
+                            format_bytes(total_bytes),
+                            elapsed_ms as f64 / 1000.0,
+                            format_speed(average_speed_bytes_per_sec)
+                        );
+                        for p in output_paths {
+                            println!("  Saved: {p}");
+                        }
+                    }
+                    Ok(EngineEvent::TransferFailed { error, .. }) => {
+                        eprintln!("\n[Web] Transfer error: {error}");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
@@ -832,6 +1091,61 @@ mod tests {
 
         assert!(parse_cli(["send"].into_iter().map(String::from)).is_err());
         assert!(parse_cli(["receive"].into_iter().map(String::from)).is_err());
+
+        let web_send = parse_cli(
+            [
+                "web",
+                "send",
+                "photo.jpg",
+                "--text",
+                "hello",
+                "--pin",
+                "4829",
+                "--name",
+                "Desk",
+                "--no-qr",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(
+            web_send,
+            Command::WebSend {
+                paths: vec!["photo.jpg".into()],
+                text: Some("hello".into()),
+                pin: Some("4829".into()),
+                device_name: "Desk".into(),
+                no_qr: true,
+            }
+        );
+
+        let web_recv = parse_cli(
+            [
+                "web",
+                "receive",
+                "-o",
+                "/tmp/inbox",
+                "--pin",
+                "1234",
+                "--no-qr",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(
+            web_recv,
+            Command::WebReceive {
+                output_dir: PathBuf::from("/tmp/inbox"),
+                pin: Some("1234".into()),
+                device_name: default_device_name(),
+                no_qr: true,
+            }
+        );
+
+        assert!(parse_cli(["web"].into_iter().map(String::from)).is_err());
+        assert!(parse_cli(["web", "send"].into_iter().map(String::from)).is_err());
     }
 
     #[test]

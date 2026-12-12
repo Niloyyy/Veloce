@@ -106,6 +106,33 @@ class AppJoinSessionResult {
   final int fileCount;
 }
 
+class AppWebDropInfo {
+  const AppWebDropInfo({
+    required this.sessionId,
+    required this.mode,
+    required this.url,
+    required this.alternateUrls,
+    required this.port,
+    this.pin,
+    required this.fileCount,
+    required this.totalSize,
+    required this.files,
+  });
+
+  final String sessionId;
+  final String mode;
+  final String url;
+  final List<String> alternateUrls;
+  final int port;
+  final String? pin;
+  final int fileCount;
+  final int totalSize;
+  final List<AppFileSummary> files;
+
+  bool get isSend => mode == 'send';
+  bool get isReceive => mode == 'receive';
+}
+
 sealed class AppEngineEvent {
   const AppEngineEvent();
 }
@@ -277,6 +304,19 @@ abstract class VeloceRustBridge {
   Future<bool> resumeTransfer({required String transferId});
 
   bool cancelTransfer({required String transferId});
+
+  Future<AppWebDropInfo> startWebSend({
+    required List<String> paths,
+    String? text,
+    String? pin,
+  });
+
+  Future<AppWebDropInfo> startWebReceive({
+    String? outputDir,
+    String? pin,
+  });
+
+  bool stopWebDrop();
 
   void shutdown();
 }

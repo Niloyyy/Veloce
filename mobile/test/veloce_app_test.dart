@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:veloce_mobile/main.dart';
 import 'package:veloce_mobile/src/models/veloce_models.dart';
+import 'package:veloce_mobile/src/screens/receive_tab.dart';
 import 'package:veloce_mobile/src/screens/send_tab.dart';
 import 'package:veloce_mobile/src/services/platform_service.dart';
 import 'package:veloce_mobile/src/state/veloce_controller.dart';
@@ -23,6 +24,11 @@ class FakeRustBridge implements VeloceRustBridge {
   final List<String> resumedIds = [];
   final List<String> acceptedIds = [];
   List<String>? lastSentPaths;
+  List<String>? lastWebSendPaths;
+  String? lastWebSendText;
+  String? lastWebPin;
+  String? lastWebReceiveOutputDir;
+  int webDropStopCount = 0;
 
   @override
   Future<void> initRuntime() async {}
@@ -124,6 +130,57 @@ class FakeRustBridge implements VeloceRustBridge {
   bool cancelTransfer({required String transferId}) => true;
 
   @override
+  Future<AppWebDropInfo> startWebSend({
+    required List<String> paths,
+    String? text,
+    String? pin,
+  }) async {
+    lastWebSendPaths = paths;
+    lastWebSendText = text;
+    lastWebPin = pin;
+    return AppWebDropInfo(
+      sessionId: 'web-send-test',
+      mode: 'send',
+      url: 'http://192.168.1.42:49152/deadbeef',
+      alternateUrls: const ['http://10.0.0.5:49152/deadbeef'],
+      port: 49152,
+      pin: pin,
+      fileCount: paths.length,
+      totalSize: paths.isEmpty ? 0 : 2048,
+      files: [
+        for (final p in paths)
+          AppFileSummary(relativePath: p.split('/').last, size: 2048),
+      ],
+    );
+  }
+
+  @override
+  Future<AppWebDropInfo> startWebReceive({
+    String? outputDir,
+    String? pin,
+  }) async {
+    lastWebReceiveOutputDir = outputDir;
+    lastWebPin = pin;
+    return AppWebDropInfo(
+      sessionId: 'web-recv-test',
+      mode: 'receive',
+      url: 'http://192.168.1.42:49153/cafebabe',
+      alternateUrls: const [],
+      port: 49153,
+      pin: pin,
+      fileCount: 0,
+      totalSize: 0,
+      files: const [],
+    );
+  }
+
+  @override
+  bool stopWebDrop() {
+    webDropStopCount++;
+    return true;
+  }
+
+  @override
   void shutdown() {
     unawaited(events.close());
   }
@@ -133,8 +190,23 @@ class RecordingPlatformService extends VelocePlatformService {
   final List<List<String>> exportedBatches = [];
   final List<String?> exportedTreeUris = [];
   final List<String> releasedUris = [];
+  int foregroundStartCount = 0;
+  int foregroundStopCount = 0;
   PickedSaveFolder? nextPickedFolder;
   String? detectedDeviceName;
+
+  @override
+  Future<void> startForegroundTransferService({
+    required String title,
+    required String body,
+  }) async {
+    foregroundStartCount++;
+  }
+
+  @override
+  Future<void> stopForegroundTransferService() async {
+    foregroundStopCount++;
+  }
 
   @override
   Future<String?> getDetectedDeviceName() async => detectedDeviceName;
@@ -1138,6 +1210,133 @@ void main() {
     ));
     await Future<void>.delayed(Duration.zero);
     expect(fake.lastSentPaths, ['/tmp/movie.mp4']);
+  });
+
+  test('VeloceController Browser Web Drop opens Android documents zero-copy and guards lifecycle',
+      () async {
+    final fake = FakeRustBridge();
+    final platform = StreamingDocumentsPlatformService();
+    final ctrl = VeloceController(
+      bridge: fake,
+      platformService: platform,
+      enableWakelock: false,
+    );
+    addTearDown(ctrl.dispose);
+
+    final picked = await ctrl.pickSendDocuments(media: false);
+    ctrl.addSelectedPaths(picked);
+
+    expect(
+      await ctrl.startWebSend(
+        paths: ctrl.selectedPaths,
+        text: 'Check this file',
+        pin: '4829',
+      ),
+      isTrue,
+    );
+    expect(platform.openedUris, [StreamingDocumentsPlatformService.uri]);
+    expect(fake.lastWebSendPaths, [StreamingDocumentsPlatformService.reference]);
+    expect(fake.lastWebSendText, 'Check this file');
+    expect(fake.lastWebPin, '4829');
+    expect(ctrl.activeWebDrop?.isSend, isTrue);
+    expect(ctrl.activeWebDrop?.pin, '4829');
+    expect(platform.foregroundStartCount, 1);
+
+    // Changing selected files stops stale web send automatically and releases foreground guard.
+    ctrl.removeSelectedPath(StreamingDocumentsPlatformService.uri);
+    await Future<void>.delayed(Duration.zero);
+    expect(ctrl.activeWebDrop, isNull);
+    expect(fake.webDropStopCount, 1);
+    expect(platform.foregroundStopCount, 1);
+
+    // Web Receive starts with optional PIN and keeps foreground service alive until stopped.
+    expect(await ctrl.startWebReceive(pin: '1357'), isTrue);
+    expect(ctrl.activeWebDrop?.isReceive, isTrue);
+    expect(fake.lastWebPin, '1357');
+    expect(platform.foregroundStartCount, 2);
+
+    ctrl.stopWebDrop();
+    await Future<void>.delayed(Duration.zero);
+    expect(ctrl.activeWebDrop, isNull);
+    expect(fake.webDropStopCount, 2);
+    expect(platform.foregroundStopCount, 2);
+  });
+
+  testWidgets('SendTab renders Browser Web Drop card and Stop control',
+      (tester) async {
+    tester.view.physicalSize = const Size(600, 1200);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final fake = FakeRustBridge();
+    final ctrl = VeloceController(bridge: fake, enableWakelock: false);
+    addTearDown(ctrl.dispose);
+
+    ctrl.addSelectedPaths(['/tmp/report.pdf']);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: AnimatedBuilder(
+            animation: ctrl,
+            builder: (_, __) => SendTab(controller: ctrl),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Browser Link (No App Needed)'), findsOneWidget);
+    final startBtn = find.text('Start Browser Link (1)');
+    await tester.ensureVisible(startBtn);
+    await tester.tap(startBtn);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Browser Link Ready'), findsOneWidget);
+    expect(find.text('http://192.168.1.42:49152/deadbeef'), findsOneWidget);
+
+    await tester.tap(find.text('Stop'));
+    await tester.pumpAndSettle();
+    expect(find.text('Browser Link Ready'), findsNothing);
+  });
+
+  testWidgets('ReceiveTab renders Browser Web Drop card with PIN and Stop control',
+      (tester) async {
+    tester.view.physicalSize = const Size(600, 1200);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final fake = FakeRustBridge();
+    final ctrl = VeloceController(bridge: fake, enableWakelock: false);
+    addTearDown(ctrl.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: AnimatedBuilder(
+            animation: ctrl,
+            builder: (_, __) => ReceiveTab(controller: ctrl),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byType(Switch));
+    await tester.pumpAndSettle();
+
+    final openDropBtn = find.text('Open Browser Drop');
+    await tester.ensureVisible(openDropBtn);
+    await tester.tap(openDropBtn);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Browser Drop Ready'), findsOneWidget);
+    expect(find.text('http://192.168.1.42:49153/cafebabe'), findsOneWidget);
+    expect(ctrl.activeWebDrop?.pin, isNotNull);
+
+    await tester.tap(find.text('Stop'));
+    await tester.pumpAndSettle();
+    expect(find.text('Browser Drop Ready'), findsNothing);
   });
 }
 

@@ -8,11 +8,11 @@ use core_storage::ChunkSource;
 use core_transport::{
     DiscoveryEvent, EndpointOptions, EndpointSessionOutcome, IncomingOfferDecision, LocalPeer,
     StreamFile, StreamInput, StreamOffer, TransferDirection, TransportError, VeloceEndpoint,
-    STREAM_CHUNK_SIZE,
+    WebDropEvent, WebDropInfo, WebDropSendItem, WebDropServer, WebDropSource, STREAM_CHUNK_SIZE,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Error)]
@@ -139,6 +139,44 @@ pub struct JoinSessionResultDto {
     pub file_count: u32,
 }
 
+/// Metadata describing an active Browser Web Drop HTTP session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebDropInfoDto {
+    pub session_id: String,
+    pub mode: String,
+    pub url: String,
+    pub alternate_urls: Vec<String>,
+    pub port: u16,
+    pub pin: Option<String>,
+    pub file_count: u32,
+    pub total_size: u64,
+    pub files: Vec<FileSummaryDto>,
+}
+
+impl From<WebDropInfo> for WebDropInfoDto {
+    fn from(info: WebDropInfo) -> Self {
+        Self {
+            session_id: info.session_id,
+            mode: info.mode.as_str().to_string(),
+            url: info.url,
+            alternate_urls: info.alternate_urls,
+            port: info.port,
+            pin: info.pin,
+            file_count: info.file_count,
+            total_size: info.total_size,
+            files: info
+                .files
+                .into_iter()
+                .map(|f| FileSummaryDto {
+                    relative_path: f.relative_path,
+                    size: f.size,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Tagged union of all asynchronous events streamed from Rust to the decoupled frontend UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -229,6 +267,7 @@ pub struct VeloceEngine {
     profile: TransferProfile,
     pending_offers: Arc<Mutex<HashMap<String, oneshot::Sender<IncomingOfferDecision>>>>,
     managed_transfers: Arc<Mutex<HashMap<String, ManagedTransfer>>>,
+    web_drop: Mutex<Option<WebDropServer>>,
     events_tx: broadcast::Sender<EngineEvent>,
     parallel_streams: usize,
     cancel: CancellationToken,
@@ -574,6 +613,7 @@ impl VeloceEngine {
             profile,
             pending_offers,
             managed_transfers,
+            web_drop: Mutex::new(None),
             events_tx,
             parallel_streams,
             cancel,
@@ -973,11 +1013,183 @@ impl VeloceEngine {
         self.endpoint.cancel_transfer(transfer_id) || was_managed
     }
 
+    /// Starts an ephemeral local Browser Web Drop **Send** server serving the given file/folder
+    /// paths and/or text note over LAN HTTP with optional PIN protection.
+    pub async fn start_web_send(
+        &self,
+        paths: Vec<String>,
+        text: Option<String>,
+        pin: Option<String>,
+    ) -> Result<WebDropInfoDto> {
+        let items: Vec<WebDropSendItem> = paths
+            .into_iter()
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| {
+                let pb = PathBuf::from(&p);
+                let name = pb
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                WebDropSendItem {
+                    name,
+                    source: WebDropSource::Path(pb),
+                }
+            })
+            .collect();
+        self.start_web_send_items(items, text, pin).await
+    }
+
+    /// Starts a Browser Web Drop **Send** server from pre-resolved items (supporting both
+    /// filesystem paths and zero-copy open file descriptors on Android).
+    pub async fn start_web_send_items(
+        &self,
+        items: Vec<WebDropSendItem>,
+        text: Option<String>,
+        pin: Option<String>,
+    ) -> Result<WebDropInfoDto> {
+        let (wd_tx, wd_rx) = mpsc::unbounded_channel();
+        let server = WebDropServer::start_send(
+            self.endpoint.device_name().to_string(),
+            items,
+            text,
+            pin,
+            self.endpoint.override_lan_addrs(),
+            wd_tx,
+        )
+        .await?;
+        let dto = WebDropInfoDto::from(server.info().clone());
+        spawn_web_drop_event_forwarder(wd_rx, self.events_tx.clone(), self.cancel.clone());
+        let previous = self
+            .web_drop
+            .lock()
+            .expect("web_drop lock poisoned")
+            .replace(server);
+        if let Some(prev) = previous {
+            prev.stop();
+        }
+        Ok(dto)
+    }
+
+    /// Starts an ephemeral local Browser Web Drop **Receive** server saving uploaded files and
+    /// text clips into `output_dir`.
+    pub async fn start_web_receive(
+        &self,
+        output_dir: String,
+        pin: Option<String>,
+    ) -> Result<WebDropInfoDto> {
+        let trimmed = output_dir.trim();
+        if trimmed.is_empty() {
+            return Err(FfiError::InvalidArgument(
+                "output_dir must not be empty".into(),
+            ));
+        }
+        let (wd_tx, wd_rx) = mpsc::unbounded_channel();
+        let server = WebDropServer::start_receive(
+            self.endpoint.device_name().to_string(),
+            PathBuf::from(trimmed),
+            pin,
+            self.endpoint.override_lan_addrs(),
+            wd_tx,
+        )
+        .await?;
+        let dto = WebDropInfoDto::from(server.info().clone());
+        spawn_web_drop_event_forwarder(wd_rx, self.events_tx.clone(), self.cancel.clone());
+        let previous = self
+            .web_drop
+            .lock()
+            .expect("web_drop lock poisoned")
+            .replace(server);
+        if let Some(prev) = previous {
+            prev.stop();
+        }
+        Ok(dto)
+    }
+
+    /// Stops any active Browser Web Drop HTTP server.
+    pub fn stop_web_drop(&self) -> bool {
+        let existing = self
+            .web_drop
+            .lock()
+            .expect("web_drop lock poisoned")
+            .take();
+        if let Some(server) = existing {
+            server.stop();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Cleanly shuts down the endpoint and all background tasks.
     pub fn shutdown(&self) {
+        self.stop_web_drop();
         self.cancel.cancel();
         self.endpoint.shutdown();
     }
+}
+
+fn spawn_web_drop_event_forwarder(
+    mut rx: mpsc::UnboundedReceiver<WebDropEvent>,
+    tx: broadcast::Sender<EngineEvent>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                item = rx.recv() => {
+                    let Some(evt) = item else { break };
+                    match evt {
+                        WebDropEvent::Progress(p) => {
+                            let _ = tx.send(EngineEvent::TransferProgress {
+                                transfer_id: p.transfer_id,
+                                direction: direction_str(p.direction).into(),
+                                bytes_transferred: p.bytes_transferred,
+                                total_bytes: p.total_bytes,
+                                chunks_verified: p.chunks_verified,
+                                total_chunks: p.total_chunks,
+                                speed_bytes_per_sec: p.speed_bytes_per_sec,
+                                eta_seconds: p.eta_seconds,
+                                elapsed_ms: p.elapsed_ms,
+                                connection_type: p.connection_type.as_str().into(),
+                            });
+                        }
+                        WebDropEvent::Completed {
+                            transfer_id,
+                            direction,
+                            summary,
+                        } => {
+                            let _ = tx.send(EngineEvent::TransferCompleted {
+                                transfer_id,
+                                direction: direction_str(direction).into(),
+                                total_bytes: summary.total_bytes,
+                                total_chunks: summary.total_chunks,
+                                elapsed_ms: summary.data_elapsed_ms,
+                                average_speed_bytes_per_sec: summary.steady_state_speed_bytes_per_sec,
+                                output_paths: summary
+                                    .finalized_paths
+                                    .into_iter()
+                                    .map(|p| p.display().to_string())
+                                    .collect(),
+                            });
+                        }
+                        WebDropEvent::Failed {
+                            transfer_id,
+                            direction,
+                            error,
+                        } => {
+                            let _ = tx.send(EngineEvent::TransferFailed {
+                                transfer_id,
+                                direction: direction_str(direction).into(),
+                                error,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn is_transient_network_error(err: &TransportError) -> bool {

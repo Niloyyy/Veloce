@@ -6,6 +6,8 @@ import {
   FolderPlus,
   Globe,
   Laptop,
+  Link2,
+  Lock,
   MessageSquareText,
   QrCode,
   Send,
@@ -16,14 +18,16 @@ import {
   X,
 } from "lucide-react";
 import { memo, useEffect, useState } from "react";
-import type { PeerDto, StartSessionResult } from "../types/veloce";
+import type { PeerDto, StartSessionResult, WebDropInfo } from "../types/veloce";
 import { QrCodeCard } from "./QrCodeCard";
+import { WebDropCard } from "./WebDropCard";
 
 interface SendViewProps {
   peers: PeerDto[];
   selectedPaths: string[];
   trustedNodeIds: ReadonlySet<string>;
   activeSession: StartSessionResult | null;
+  activeWebDrop: WebDropInfo | null;
   hasRelay: boolean;
   busy: boolean;
   incomingTextDraft?: { id: number; text: string } | null;
@@ -32,6 +36,9 @@ interface SendViewProps {
   onClearPaths: () => void;
   onStartSession: (paths: string[], targetPeerNodeId?: string) => Promise<void>;
   onSendText: (text: string, targetPeerNodeId?: string) => Promise<void>;
+  onStartWebSend: (paths: string[], text?: string, pin?: string) => Promise<void>;
+  onStopWebDrop: () => void;
+  onOpenUrl: (url: string) => void;
   onToggleTrustPeer: (peer: PeerDto) => void;
   onStopSharing: () => void;
 }
@@ -52,6 +59,7 @@ export const SendView = memo(function SendView({
   selectedPaths,
   trustedNodeIds,
   activeSession,
+  activeWebDrop,
   hasRelay,
   busy,
   incomingTextDraft,
@@ -60,12 +68,17 @@ export const SendView = memo(function SendView({
   onClearPaths,
   onStartSession,
   onSendText,
+  onStartWebSend,
+  onStopWebDrop,
+  onOpenUrl,
   onToggleTrustPeer,
   onStopSharing,
 }: SendViewProps) {
   const [quickText, setQuickText] = useState("");
   const [textOpen, setTextOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [usePin, setUsePin] = useState(false);
+  const [webPin, setWebPin] = useState("");
 
   useEffect(() => {
     if (incomingTextDraft && incomingTextDraft.text.trim().length > 0) {
@@ -118,6 +131,25 @@ export const SendView = memo(function SendView({
       onAddPaths(paths);
     }
     await onStartSession(paths);
+  };
+
+  const handleTogglePin = (checked: boolean) => {
+    setUsePin(checked);
+    if (checked && webPin.trim().length === 0) {
+      setWebPin(String(Math.floor(1000 + Math.random() * 9000)));
+    }
+  };
+
+  const handleStartBrowserLink = async () => {
+    let paths = selectedPaths;
+    const text = quickText.trim() || undefined;
+    if (paths.length === 0 && !text) {
+      paths = (await window.veloce?.pickFiles()) ?? [];
+      if (paths.length === 0) return;
+      onAddPaths(paths);
+    }
+    const pin = usePin && webPin.trim().length > 0 ? webPin.trim() : undefined;
+    await onStartWebSend(paths, text, pin);
   };
 
   const handlePasteClipboard = async () => {
@@ -347,6 +379,70 @@ export const SendView = memo(function SendView({
           </div>
         )}
       </section>
+
+      {activeWebDrop?.mode === "send" ? (
+        <WebDropCard
+          key={activeWebDrop.url}
+          info={activeWebDrop}
+          onStop={onStopWebDrop}
+          onOpenUrl={onOpenUrl}
+        />
+      ) : (
+        <section className="panel web-drop-panel">
+          <div className="global-share-row">
+            <div className="global-share-copy">
+              <h3 className="panel-title-inline">
+                <Link2 size={16} className="accent-icon" />
+                <span>Browser Link (No App Needed)</span>
+              </h3>
+              <p className="muted-sm">
+                Share with any phone, tablet, or computer on your Wi-Fi — they just scan a QR or
+                open a link in their browser.
+              </p>
+              <div className="pin-inline-row">
+                <label className="pin-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={usePin}
+                    onChange={(e) => handleTogglePin(e.target.checked)}
+                  />
+                  <Lock size={12} />
+                  <span>Protect with PIN</span>
+                </label>
+                {usePin && (
+                  <input
+                    className="pin-input"
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={8}
+                    aria-label="Browser link PIN"
+                    placeholder="4-digit PIN"
+                    value={webPin}
+                    onChange={(e) => setWebPin(e.target.value)}
+                  />
+                )}
+              </div>
+            </div>
+            <button
+              className="btn-secondary"
+              type="button"
+              disabled={busy}
+              onClick={handleStartBrowserLink}
+            >
+              <Link2 size={15} />
+              <span>
+                {busy
+                  ? "Starting..."
+                  : selectedPaths.length > 0
+                    ? `Browser Link (${selectedPaths.length})`
+                    : hasQuickText
+                      ? "Share Text via Browser"
+                      : "Browser Link"}
+              </span>
+            </button>
+          </div>
+        </section>
+      )}
 
       {activeSession ? (
         <QrCodeCard

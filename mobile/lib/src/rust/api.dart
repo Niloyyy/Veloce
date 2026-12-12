@@ -107,6 +107,30 @@ class MobileJoinSessionResult {
   final int fileCount;
 }
 
+class MobileWebDropInfo {
+  const MobileWebDropInfo({
+    required this.sessionId,
+    required this.mode,
+    required this.url,
+    required this.alternateUrls,
+    required this.port,
+    this.pin,
+    required this.fileCount,
+    required this.totalSize,
+    required this.files,
+  });
+
+  final String sessionId;
+  final String mode;
+  final String url;
+  final List<String> alternateUrls;
+  final int port;
+  final String? pin;
+  final int fileCount;
+  final BigInt totalSize;
+  final List<MobileFileSummary> files;
+}
+
 sealed class MobileEngineEvent {
   const MobileEngineEvent();
 }
@@ -278,5 +302,20 @@ bool pauseTransfer({required String transferId}) => _unlinked();
 Future<bool> resumeTransfer({required String transferId}) async => _unlinked();
 
 bool cancelTransfer({required String transferId}) => _unlinked();
+
+Future<MobileWebDropInfo> startWebSend({
+  required List<String> paths,
+  String? text,
+  String? pin,
+}) async =>
+    _unlinked();
+
+Future<MobileWebDropInfo> startWebReceive({
+  String? outputDir,
+  String? pin,
+}) async =>
+    _unlinked();
+
+bool stopWebDrop() => _unlinked();
 
 void shutdown() {}

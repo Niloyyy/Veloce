@@ -8,6 +8,7 @@ pub mod nat;
 pub mod port_map;
 mod streaming;
 pub mod transfer;
+pub mod web_drop;
 
 pub use discovery::{
     classify_interface_priority, local_addrs_with_options, local_lan_addrs,
@@ -30,6 +31,10 @@ pub use streaming::{StreamFile, StreamInput, StreamOffer, STREAM_CHUNK_SIZE};
 pub use transfer::{
     run_receiver_session, run_receiver_session_with_profile, run_sender_session, TransferConfig,
     TransferDirection, TransferProgress, TransferSummary, DEFAULT_PARALLEL_STREAMS,
+};
+pub use web_drop::{
+    WebDropEvent, WebDropFileEntry, WebDropInfo, WebDropMode, WebDropSendItem, WebDropServer,
+    WebDropSource,
 };
 
 #[cfg(test)]

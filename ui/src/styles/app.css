@@ -1481,3 +1481,97 @@ p {
   flex-shrink: 0;
   margin-top: 1px;
 }
+
+.web-drop-panel {
+  border-color: color-mix(in srgb, var(--lan) 32%, var(--border));
+}
+
+.web-drop-card {
+  border-color: color-mix(in srgb, var(--lan) 38%, var(--border));
+}
+
+.pin-inline-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.pin-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.pin-checkbox input {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.pin-input {
+  width: 108px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+}
+
+.pin-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  background: color-mix(in srgb, var(--lan) 16%, transparent);
+  color: var(--lan);
+}
+
+.web-drop-alt-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.web-drop-alt-toggle {
+  align-self: flex-start;
+  background: transparent;
+  border: none;
+  padding: 0;
+  font: inherit;
+  font-size: 0.76rem;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.web-drop-alt-toggle:hover {
+  text-decoration: underline;
+}
+
+.web-drop-alt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.web-drop-alt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+}

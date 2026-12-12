@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -7,6 +8,7 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 import '../models/veloce_models.dart';
 import '../state/veloce_controller.dart';
 import '../utils/formatters.dart';
+import '../widgets/web_drop_card.dart';
 
 class ReceiveTab extends StatefulWidget {
   const ReceiveTab({
@@ -24,14 +26,17 @@ class ReceiveTab extends StatefulWidget {
 
 class _ReceiveTabState extends State<ReceiveTab> {
   final TextEditingController _ticketController = TextEditingController();
+  final TextEditingController _webPinController = TextEditingController();
   AppTicketPreview? _preview;
   String? _parseError;
   Timer? _debounce;
+  bool _useWebPin = false;
 
   @override
   void dispose() {
     _debounce?.cancel();
     _ticketController.dispose();
+    _webPinController.dispose();
     super.dispose();
   }
 
@@ -101,9 +106,26 @@ class _ReceiveTabState extends State<ReceiveTab> {
     }
   }
 
+  void _toggleWebPin(bool enabled) {
+    setState(() {
+      _useWebPin = enabled;
+      if (enabled && _webPinController.text.trim().isEmpty) {
+        _webPinController.text = (1000 + Random().nextInt(9000)).toString();
+      }
+    });
+  }
+
+  Future<void> _startBrowserReceive() async {
+    final pin = _useWebPin && _webPinController.text.trim().isNotEmpty
+        ? _webPinController.text.trim()
+        : null;
+    await widget.controller.startWebReceive(pin: pin);
+  }
+
   @override
   Widget build(BuildContext context) {
     final ctrl = widget.controller;
+    final webDrop = ctrl.activeWebDrop;
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
@@ -277,6 +299,86 @@ class _ReceiveTabState extends State<ReceiveTab> {
             ),
           ),
         ),
+        const SizedBox(height: 12),
+        if (webDrop != null && webDrop.isReceive)
+          WebDropCard(
+            info: webDrop,
+            saveDestinationLabel: ctrl.settings.effectiveSaveLabel,
+            onStop: ctrl.stopWebDrop,
+          )
+        else
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.link_rounded, size: 19, color: Color(0xFF10B981)),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Receive from Any Browser (No App Needed)',
+                          style: Theme.of(context).textTheme.titleSmall,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    'Open a temporary upload page on your Wi-Fi so any phone or laptop can send files or text directly to this device.',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      SizedBox(
+                        height: 32,
+                        child: Switch(
+                          value: _useWebPin,
+                          onChanged: ctrl.busy ? null : _toggleWebPin,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        'Protect with PIN',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                      if (_useWebPin) ...[
+                        const SizedBox(width: 10),
+                        SizedBox(
+                          width: 92,
+                          child: TextField(
+                            controller: _webPinController,
+                            keyboardType: TextInputType.number,
+                            maxLength: 8,
+                            decoration: const InputDecoration(
+                              counterText: '',
+                              isDense: true,
+                              hintText: '4-digit',
+                              contentPadding:
+                                  EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                              border: OutlineInputBorder(),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.tonalIcon(
+                      onPressed: ctrl.busy ? null : _startBrowserReceive,
+                      icon: const Icon(Icons.upload_file_rounded, size: 18),
+                      label: Text(ctrl.busy ? 'Starting...' : 'Open Browser Drop'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
       ],
     );
   }

@@ -35,6 +35,13 @@ interface NativeClient {
   pauseTransfer(transferId: string): boolean;
   resumeTransfer(transferId: string): Promise<boolean>;
   cancelTransfer(transferId: string): boolean;
+  startWebSend(
+    paths: string[],
+    text?: string | null,
+    pin?: string | null,
+  ): Promise<string>;
+  startWebReceive(outputDir: string, pin?: string | null): Promise<string>;
+  stopWebDrop(): boolean;
   shutdown(): void;
 }
 
@@ -117,6 +124,7 @@ let shownBackgroundHint = false;
 let powerBlockerId: number | null = null;
 let pendingSharedPayload: SharedDesktopPayload | null = null;
 let rendererSubscribedToShare = false;
+let webDropActive = false;
 const activeTransferIds = new Set<string>();
 
 function defaultSettings(): DesktopSettings {
@@ -292,7 +300,7 @@ function buildStatusPayload() {
 }
 
 function syncPowerSaveBlocker(): void {
-  if (activeTransferIds.size > 0) {
+  if (activeTransferIds.size > 0 || webDropActive) {
     if (powerBlockerId === null || !powerSaveBlocker.isStarted(powerBlockerId)) {
       try {
         powerBlockerId = powerSaveBlocker.start("prevent-app-suspension");
@@ -353,6 +361,7 @@ async function initNativeEngine(): Promise<void> {
     client = null;
   }
   activeTransferIds.clear();
+  webDropActive = false;
   syncPowerSaveBlocker();
   initError = null;
 
@@ -541,7 +550,9 @@ function refreshTrayMenu(): void {
   const statusLine =
     activeCount > 0
       ? `Active transfers: ${activeCount}`
-      : `Visible as ${currentSettings.deviceName}`;
+      : webDropActive
+        ? "Browser Web Drop active"
+        : `Visible as ${currentSettings.deviceName}`;
 
   tray.setToolTip(`Veloce — ${statusLine}`);
   const contextMenu = Menu.buildFromTemplate([
@@ -929,6 +940,45 @@ function registerIpcHandlers(): void {
     if (cancelled) setTransferActive(transferId, false);
     return cancelled;
   });
+
+  ipcMain.handle(
+    "veloce:startWebSend",
+    async (_event, args: { paths?: string[]; text?: string; pin?: string }) => {
+      if (!client) throw new Error(initError ?? "Engine not ready");
+      const json = await client.startWebSend(
+        args.paths ?? [],
+        args.text ?? null,
+        args.pin ?? null,
+      );
+      webDropActive = true;
+      syncPowerSaveBlocker();
+      refreshTrayMenu();
+      return JSON.parse(json);
+    },
+  );
+
+  ipcMain.handle(
+    "veloce:startWebReceive",
+    async (_event, args: { outputDir?: string; pin?: string }) => {
+      if (!client) throw new Error(initError ?? "Engine not ready");
+      const json = await client.startWebReceive(
+        args.outputDir || currentSettings.downloadDir,
+        args.pin ?? null,
+      );
+      webDropActive = true;
+      syncPowerSaveBlocker();
+      refreshTrayMenu();
+      return JSON.parse(json);
+    },
+  );
+
+  ipcMain.handle("veloce:stopWebDrop", () => {
+    const stopped = client?.stopWebDrop() ?? false;
+    webDropActive = false;
+    syncPowerSaveBlocker();
+    refreshTrayMenu();
+    return stopped;
+  });
 }
 
 const singleInstanceLock = app.requestSingleInstanceLock();
@@ -979,6 +1029,7 @@ if (!singleInstanceLock) {
 app.on("before-quit", () => {
   isQuitting = true;
   activeTransferIds.clear();
+  webDropActive = false;
   syncPowerSaveBlocker();
   if (client) {
     try {

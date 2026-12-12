@@ -4,10 +4,10 @@ use std::fs::File;
 use std::os::fd::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
-use core_ffi::{StartSessionResultDto, VeloceEngine};
-use core_transport::{StreamFile, StreamInput};
+use core_ffi::{StartSessionResultDto, VeloceEngine, WebDropInfoDto};
+use core_transport::{StreamFile, StreamInput, WebDropSendItem, WebDropSource};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -18,6 +18,8 @@ static DOCUMENTS: LazyLock<Mutex<HashMap<i64, Document>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static STAGED_SESSIONS: LazyLock<Mutex<HashMap<String, StagedSession>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static ACTIVE_WEB_DROP_STAGING: LazyLock<Mutex<Option<TempDir>>> =
+    LazyLock::new(|| Mutex::new(None));
 
 struct Document {
     file: File,
@@ -108,11 +110,19 @@ pub(crate) fn release_staged_session(transfer_id: &str, force: bool) {
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn release_staged_web_drop() {
+    *ACTIVE_WEB_DROP_STAGING
+        .lock()
+        .expect("web drop staging lock poisoned") = None;
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn clear_all_staged_sessions() {
     STAGED_SESSIONS
         .lock()
         .expect("staged sessions lock poisoned")
         .clear();
+    release_staged_web_drop();
 }
 
 struct Source {
@@ -222,6 +232,118 @@ pub(crate) async fn start_session(
             },
         );
     Ok(result)
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) async fn start_web_send(
+    engine: &VeloceEngine,
+    paths: Vec<String>,
+    text: Option<String>,
+    pin: Option<String>,
+    cache_dir: &Path,
+) -> Result<WebDropInfoDto, String> {
+    if !paths.iter().any(|path| path.starts_with(PREFIX)) {
+        let info = engine
+            .start_web_send(paths, text, pin)
+            .await
+            .map_err(|e| e.to_string())?;
+        release_staged_web_drop();
+        return Ok(info);
+    }
+
+    let selection: Vec<Selection> = paths
+        .into_iter()
+        .map(|value| {
+            let Some(reference) = value.strip_prefix(PREFIX) else {
+                return Ok(Selection::Path(value.into()));
+            };
+            let (id, name) = reference
+                .split_once('/')
+                .ok_or("Invalid selected document.")?;
+            let id: i64 = id.parse().map_err(|_| "Invalid document handle.")?;
+            let document = DOCUMENTS
+                .lock()
+                .expect("document registry poisoned")
+                .remove(&id)
+                .ok_or("Selected document is no longer accessible.")?;
+            let name = safe_name(name);
+            Ok(Selection::Document(Source { document, name }))
+        })
+        .collect::<Result<_, &str>>()?;
+
+    let mut cache: Option<TempDir> = None;
+    let mut items = Vec::with_capacity(selection.len());
+
+    for (index, entry) in selection.into_iter().enumerate() {
+        match entry {
+            Selection::Path(path) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(safe_name)
+                    .unwrap_or_else(|| "file".into());
+                items.push(WebDropSendItem {
+                    name,
+                    source: WebDropSource::Path(path),
+                });
+            }
+            Selection::Document(Source { document, name }) => {
+                let is_seekable_file = document.file.metadata().is_ok_and(|meta| meta.is_file());
+                if let (true, Some(size)) = (is_seekable_file, document.size) {
+                    // Zero-copy positional serving directly from the detached Android FD.
+                    items.push(WebDropSendItem {
+                        name,
+                        source: WebDropSource::Descriptor {
+                            file: Arc::new(document.file),
+                            offset: document.offset,
+                            size,
+                        },
+                    });
+                } else {
+                    // Virtual or unknown-size provider pipe: stage once so HTTP Content-Length
+                    // and Range/resume downloads work reliably.
+                    if cache.is_none() {
+                        tokio::fs::create_dir_all(cache_dir)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        cache = Some(
+                            tempfile::Builder::new()
+                                .prefix(STAGING_PREFIX)
+                                .tempdir_in(cache_dir)
+                                .map_err(|e| e.to_string())?,
+                        );
+                    }
+                    let folder = cache
+                        .as_ref()
+                        .expect("cache initialized")
+                        .path()
+                        .join(index.to_string());
+                    tokio::fs::create_dir(&folder)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let staged_path = folder.join(&name);
+                    copy_document(document, &staged_path)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    items.push(WebDropSendItem {
+                        name,
+                        source: WebDropSource::Path(staged_path),
+                    });
+                }
+            }
+        }
+    }
+
+    let info = engine
+        .start_web_send_items(items, text, pin)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    *ACTIVE_WEB_DROP_STAGING
+        .lock()
+        .expect("web drop staging lock poisoned") = cache;
+
+    Ok(info)
 }
 
 type StreamingInputs = (Vec<StreamFile>, Vec<StreamInput>);
@@ -418,5 +540,50 @@ mod tests {
         assert!(!stale.exists());
         assert!(keep_dir.exists());
         assert!(keep_file.exists());
+    }
+
+    #[tokio::test]
+    async fn web_drop_document_send_serves_descriptor_zero_copy() {
+        let cache = tempfile::tempdir().unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"prefix-hello-web-drop-suffix").unwrap();
+        let id = Java_dev_veloce_p2p_SendDocuments_registerDocument(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            file.into_raw_fd(),
+            7,
+            14,
+        );
+        assert!(id > 0);
+        let engine = VeloceEngine::init(core_ffi::EngineConfigDto {
+            device_name: "Android".into(),
+            bind_addr: Some("127.0.0.1:0".into()),
+            enable_mdns: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let info = start_web_send(
+            &engine,
+            vec![format!("{PREFIX}{id}/clip.bin")],
+            Some("hi browser".into()),
+            Some("4242".into()),
+            cache.path(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(info.mode, "send");
+        assert_eq!(info.file_count, 1);
+        assert_eq!(info.total_size, 14);
+        assert_eq!(info.files[0].relative_path, "clip.bin");
+        assert_eq!(info.pin.as_deref(), Some("4242"));
+        // Zero-copy: cache directory remains completely untouched!
+        assert!(cache.path().read_dir().unwrap().next().is_none());
+
+        assert!(engine.stop_web_drop());
+        release_staged_web_drop();
+        engine.shutdown();
     }
 }

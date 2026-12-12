@@ -2,7 +2,7 @@ use std::sync::{Arc, RwLock};
 
 use core_ffi::{
     EngineConfigDto, EngineEvent, FileSummaryDto, JoinSessionResultDto, NodeInfoDto, PeerDto,
-    StartSessionResultDto, TicketPreviewDto, VeloceEngine,
+    StartSessionResultDto, TicketPreviewDto, VeloceEngine, WebDropInfoDto,
 };
 use core_protocol::TransferProfile;
 use flutter_rust_bridge::frb;
@@ -196,6 +196,37 @@ impl From<JoinSessionResultDto> for MobileJoinSessionResult {
             transfer_id: j.transfer_id,
             total_size: j.total_size,
             file_count: j.file_count,
+        }
+    }
+}
+
+/// Metadata describing a running Browser Web Drop local HTTP session.
+#[frb]
+#[derive(Debug, Clone)]
+pub struct MobileWebDropInfo {
+    pub session_id: String,
+    pub mode: String,
+    pub url: String,
+    pub alternate_urls: Vec<String>,
+    pub port: u16,
+    pub pin: Option<String>,
+    pub file_count: u32,
+    pub total_size: u64,
+    pub files: Vec<MobileFileSummary>,
+}
+
+impl From<WebDropInfoDto> for MobileWebDropInfo {
+    fn from(info: WebDropInfoDto) -> Self {
+        Self {
+            session_id: info.session_id,
+            mode: info.mode,
+            url: info.url,
+            alternate_urls: info.alternate_urls,
+            port: info.port,
+            pin: info.pin,
+            file_count: info.file_count,
+            total_size: info.total_size,
+            files: info.files.into_iter().map(MobileFileSummary::from).collect(),
         }
     }
 }
@@ -575,6 +606,65 @@ pub fn cancel_transfer(transfer_id: String) -> Result<bool, String> {
     #[cfg(target_os = "android")]
     crate::android_documents::release_staged_session(&transfer_id, true);
     Ok(state.engine.cancel_transfer(&transfer_id))
+}
+
+/// Starts a Browser Web Drop **Send** session serving selected files/documents and/or text to
+/// any browser on the same Wi-Fi / LAN / Hotspot.
+#[frb]
+pub async fn start_web_send(
+    paths: Vec<String>,
+    text: Option<String>,
+    pin: Option<String>,
+) -> Result<MobileWebDropInfo, String> {
+    let state = active_state()?;
+    #[cfg(target_os = "android")]
+    return crate::android_documents::start_web_send(
+        &state.engine,
+        paths,
+        text,
+        pin,
+        std::path::Path::new(&state.staging_cache_dir),
+    )
+    .await
+    .map(MobileWebDropInfo::from);
+
+    #[cfg(not(target_os = "android"))]
+    state
+        .engine
+        .start_web_send(paths, text, pin)
+        .await
+        .map(MobileWebDropInfo::from)
+        .map_err(|e| e.to_string())
+}
+
+/// Starts a Browser Web Drop **Receive** session accepting file/text uploads from any browser
+/// on the same Wi-Fi / LAN / Hotspot into `output_dir` (or the default download directory).
+#[frb]
+pub async fn start_web_receive(
+    output_dir: Option<String>,
+    pin: Option<String>,
+) -> Result<MobileWebDropInfo, String> {
+    let state = active_state()?;
+    let target_dir = output_dir
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(state.default_download_dir);
+    #[cfg(target_os = "android")]
+    crate::android_documents::release_staged_web_drop();
+    state
+        .engine
+        .start_web_receive(target_dir, pin)
+        .await
+        .map(MobileWebDropInfo::from)
+        .map_err(|e| e.to_string())
+}
+
+/// Stops any active Browser Web Drop server and releases staged temporary files.
+#[frb(sync)]
+pub fn stop_web_drop() -> Result<bool, String> {
+    let state = active_state()?;
+    #[cfg(target_os = "android")]
+    crate::android_documents::release_staged_web_drop();
+    Ok(state.engine.stop_web_drop())
 }
 
 /// Cleanly shuts down the QUIC endpoint, mDNS daemon, and background tasks.

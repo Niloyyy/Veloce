@@ -81,6 +81,18 @@ export interface JoinSessionResult {
   fileCount: number;
 }
 
+export interface WebDropInfo {
+  sessionId: string;
+  mode: "send" | "receive";
+  url: string;
+  alternateUrls: string[];
+  port: number;
+  pin?: string | null;
+  fileCount: number;
+  totalSize: number;
+  files: FileSummary[];
+}
+
 export interface IncomingOfferEvent {
   type: "IncomingOffer";
   transferId: string;
@@ -214,6 +226,16 @@ export interface VeloceBridgeApi {
   pauseTransfer: (transferId: string) => Promise<boolean>;
   resumeTransfer: (transferId: string) => Promise<boolean>;
   cancelTransfer: (transferId: string) => Promise<boolean>;
+  startWebSend: (args: {
+    paths?: string[];
+    text?: string;
+    pin?: string;
+  }) => Promise<WebDropInfo>;
+  startWebReceive: (args: {
+    outputDir?: string;
+    pin?: string;
+  }) => Promise<WebDropInfo>;
+  stopWebDrop: () => Promise<boolean>;
   consumePendingShare?: () => Promise<SharedDesktopPayload | null>;
   onSharedContent?: (listener: (payload: SharedDesktopPayload) => void) => () => void;
   onEvent: (listener: (event: EngineEvent) => void) => () => void;

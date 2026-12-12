@@ -187,6 +187,43 @@ impl VeloceNativeClient {
         self.engine.cancel_transfer(&transfer_id)
     }
 
+    /// Starts a Browser Web Drop **Send** session (returns JSON `WebDropInfoDto`).
+    #[napi]
+    pub async fn start_web_send(
+        &self,
+        paths: Vec<String>,
+        text: Option<String>,
+        pin: Option<String>,
+    ) -> Result<String> {
+        let info = self
+            .engine
+            .start_web_send(paths, text, pin)
+            .await
+            .map_err(to_napi_err)?;
+        serde_json::to_string(&info).map_err(to_napi_err)
+    }
+
+    /// Starts a Browser Web Drop **Receive** session (returns JSON `WebDropInfoDto`).
+    #[napi]
+    pub async fn start_web_receive(
+        &self,
+        output_dir: String,
+        pin: Option<String>,
+    ) -> Result<String> {
+        let info = self
+            .engine
+            .start_web_receive(output_dir, pin)
+            .await
+            .map_err(to_napi_err)?;
+        serde_json::to_string(&info).map_err(to_napi_err)
+    }
+
+    /// Stops any active Browser Web Drop HTTP server.
+    #[napi]
+    pub fn stop_web_drop(&self) -> bool {
+        self.engine.stop_web_drop()
+    }
+
     /// Cleanly shuts down the QUIC endpoint, mDNS daemon, and background tasks.
     #[napi]
     pub fn shutdown(&self) {

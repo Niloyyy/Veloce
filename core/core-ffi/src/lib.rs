@@ -4,7 +4,7 @@ pub mod napi_bridge;
 
 pub use engine::{
     EngineConfigDto, EngineEvent, FfiError, FileSummaryDto, JoinSessionResultDto, NodeInfoDto,
-    PeerDto, StartSessionResultDto, TicketPreviewDto, VeloceEngine,
+    PeerDto, StartSessionResultDto, TicketPreviewDto, VeloceEngine, WebDropInfoDto,
 };
 
 #[cfg(test)]
@@ -310,5 +310,115 @@ mod tests {
 
         assert_eq!(id1, id2);
         assert!(key_path.exists());
+    }
+
+    #[tokio::test]
+    async fn engine_web_drop_send_and_receive_emit_events_and_stop_cleanly() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let src_dir = tempdir().unwrap();
+        let dst_dir = tempdir().unwrap();
+        let src_file = src_dir.path().join("hello.txt");
+        fs::write(&src_file, b"browser-drop-payload").unwrap();
+
+        let engine = VeloceEngine::init(EngineConfigDto {
+            device_name: "WebDropEngine".into(),
+            bind_addr: Some("127.0.0.1:0".into()),
+            enable_mdns: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let mut events = engine.subscribe_events();
+
+        // 1. Start Web Send with PIN
+        let send_info = engine
+            .start_web_send(
+                vec![src_file.display().to_string()],
+                Some("clip text".into()),
+                Some("2468".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(send_info.mode, "send");
+        assert_eq!(send_info.file_count, 1);
+        assert_eq!(send_info.pin.as_deref(), Some("2468"));
+        let token = send_info.url.rsplit('/').next().unwrap().to_string();
+
+        // Download file over loopback HTTP with X-Veloce-Pin
+        let mut stream = TcpStream::connect(("127.0.0.1", send_info.port))
+            .await
+            .unwrap();
+        let req = format!(
+            "GET /{token}/download/0 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Veloce-Pin: 2468\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.starts_with("HTTP/1.1 200 OK"), "{resp_str}");
+        assert!(resp_str.ends_with("browser-drop-payload"));
+
+        // Confirm EngineEvent::TransferCompleted (direction == "send") arrived
+        let deadline = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => panic!("timed out waiting for web send TransferCompleted"),
+                evt = events.recv() => {
+                    if let EngineEvent::TransferCompleted { direction, total_bytes, .. } = evt.unwrap() {
+                        if direction == "send" {
+                            assert_eq!(total_bytes, 20);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Switching to Web Receive replaces previous server and accepts uploads
+        let recv_info = engine
+            .start_web_receive(dst_dir.path().display().to_string(), None)
+            .await
+            .unwrap();
+        assert_eq!(recv_info.mode, "receive");
+        let recv_token = recv_info.url.rsplit('/').next().unwrap().to_string();
+
+        let body = b"uploaded-from-browser";
+        let mut up = TcpStream::connect(("127.0.0.1", recv_info.port))
+            .await
+            .unwrap();
+        let up_req = format!(
+            "POST /{recv_token}/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nX-File-Name: from-web.txt\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        up.write_all(up_req.as_bytes()).await.unwrap();
+        up.write_all(body).await.unwrap();
+        let mut up_resp = Vec::new();
+        up.read_to_end(&mut up_resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&up_resp).starts_with("HTTP/1.1 200 OK"));
+
+        let deadline2 = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(deadline2);
+        loop {
+            tokio::select! {
+                _ = &mut deadline2 => panic!("timed out waiting for web receive TransferCompleted"),
+                evt = events.recv() => {
+                    if let EngineEvent::TransferCompleted { direction, output_paths, .. } = evt.unwrap() {
+                        if direction == "receive" {
+                            assert_eq!(output_paths.len(), 1);
+                            assert_eq!(fs::read(&output_paths[0]).unwrap(), body);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(engine.stop_web_drop());
+        assert!(!engine.stop_web_drop());
+        engine.shutdown();
     }
 }

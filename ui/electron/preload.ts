@@ -50,6 +50,11 @@ const veloceApi = {
     ipcRenderer.invoke("veloce:resumeTransfer", transferId),
   cancelTransfer: (transferId: string) =>
     ipcRenderer.invoke("veloce:cancelTransfer", transferId),
+  startWebSend: (args: { paths?: string[]; text?: string; pin?: string }) =>
+    ipcRenderer.invoke("veloce:startWebSend", args),
+  startWebReceive: (args: { outputDir?: string; pin?: string }) =>
+    ipcRenderer.invoke("veloce:startWebReceive", args),
+  stopWebDrop: () => ipcRenderer.invoke("veloce:stopWebDrop"),
   consumePendingShare: () => ipcRenderer.invoke("veloce:consumePendingShare"),
   onSharedContent: (listener: (payload: unknown) => void) => {
     const wrapped = (_ipcEvent: Electron.IpcRendererEvent, payload: unknown) => {

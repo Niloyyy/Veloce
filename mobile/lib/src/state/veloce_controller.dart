@@ -326,6 +326,7 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
   final Map<String, TrustedPeer> _trustedPeers = {};
   final Map<String, TransferItem> _transfers = {};
   AppStartSessionResult? _activeSession;
+  AppWebDropInfo? _activeWebDrop;
   final List<AppEventIncomingOffer> _pendingOffers = [];
   StreamSubscription<AppEngineEvent>? _eventSub;
   bool _transferGuardsEnabled = false;
@@ -363,6 +364,7 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
   bool get hasCompletedTransfers =>
       _transfers.values.any((t) => t.isTerminal);
   AppStartSessionResult? get activeSession => _activeSession;
+  AppWebDropInfo? get activeWebDrop => _activeWebDrop;
   AppEventIncomingOffer? get pendingOffer =>
       _pendingOffers.isEmpty ? null : _pendingOffers.first;
   List<AppEventIncomingOffer> get pendingOffers =>
@@ -458,7 +460,10 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
         _peers.clear();
         _safeNotifyListeners();
       }
-      if (!_busy && activeTransferCount == 0 && _activeSession == null) {
+      if (!_busy &&
+          activeTransferCount == 0 &&
+          _activeSession == null &&
+          _activeWebDrop == null) {
         await _startEngine();
         if (current.isNotEmpty) {
           unawaited(_tryAutoResumeInterrupted(engineRestarted: true));
@@ -491,6 +496,9 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
     }
     if (changed) {
       stopHostingSession();
+      if (_activeWebDrop?.isSend ?? false) {
+        stopWebDrop();
+      }
       _safeNotifyListeners();
     }
   }
@@ -511,6 +519,9 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
     _documentNames.remove(targetPath);
     if (removed) {
       stopHostingSession();
+      if (_activeWebDrop?.isSend ?? false) {
+        stopWebDrop();
+      }
       _safeNotifyListeners();
     }
   }
@@ -520,6 +531,9 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
     _selectedPaths.clear();
     _documentNames.clear();
     stopHostingSession();
+    if (_activeWebDrop?.isSend ?? false) {
+      stopWebDrop();
+    }
     _safeNotifyListeners();
   }
 
@@ -841,6 +855,7 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
 
     if (needsRestart) {
       _activeSession = null;
+      _activeWebDrop = null;
       await _startEngine();
     }
   }
@@ -1101,6 +1116,93 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
       _bridge.cancelTransfer(transferId: session.transferId);
     } catch (_) {}
     notifyListeners();
+  }
+
+  /// Starts a local Browser Web Drop **Send** server serving selected files/documents
+  /// and/or a text note over Wi-Fi HTTP (zero-copy for Android content URIs).
+  Future<bool> startWebSend({
+    required List<String> paths,
+    String? text,
+    String? pin,
+  }) async {
+    final cleanText = text?.trim();
+    final hasText = cleanText != null && cleanText.isNotEmpty;
+    if (paths.isEmpty && !hasText) return false;
+    _busy = true;
+    _actionError = null;
+    notifyListeners();
+    var references = const <String>[];
+    try {
+      final documentUris = paths.where(_documentNames.containsKey).toList();
+      final List<String> sources;
+      if (documentUris.isEmpty) {
+        sources = paths;
+      } else {
+        references = await _platform.openSendDocuments(documentUris);
+        if (references.length != documentUris.length) {
+          throw Exception('Could not open all selected files.');
+        }
+        final documents = Map<String, String>.fromIterables(documentUris, references);
+        sources = [for (final path in paths) documents[path] ?? path];
+      }
+      final cleanPin = pin?.trim();
+      final info = await _bridge.startWebSend(
+        paths: sources,
+        text: hasText ? cleanText : null,
+        pin: cleanPin != null && cleanPin.isNotEmpty ? cleanPin : null,
+      );
+      _activeWebDrop = info;
+      await _syncActiveTransferGuards();
+      return true;
+    } catch (err) {
+      _actionError = _humanizeError(err);
+      return false;
+    } finally {
+      if (references.isNotEmpty) {
+        try {
+          await _platform.releaseSendDocuments(references);
+        } catch (_) {
+          // The engine owns the descriptors it consumed.
+        }
+      }
+      _busy = false;
+      _safeNotifyListeners();
+    }
+  }
+
+  /// Starts a local Browser Web Drop **Receive** server accepting file and text uploads
+  /// from any browser on the same Wi-Fi / Hotspot.
+  Future<bool> startWebReceive({String? pin}) async {
+    _busy = true;
+    _actionError = null;
+    notifyListeners();
+    try {
+      final cleanPin = pin?.trim();
+      final info = await _bridge.startWebReceive(
+        outputDir: _activeReceiveOutputDir(),
+        pin: cleanPin != null && cleanPin.isNotEmpty ? cleanPin : null,
+      );
+      _activeWebDrop = info;
+      await _syncActiveTransferGuards();
+      return true;
+    } catch (err) {
+      _actionError = _humanizeError(err);
+      return false;
+    } finally {
+      _busy = false;
+      _safeNotifyListeners();
+    }
+  }
+
+  /// Stops any active Browser Web Drop server immediately.
+  void stopWebDrop() {
+    if (_activeWebDrop == null) return;
+    _activeWebDrop = null;
+    try {
+      _bridge.stopWebDrop();
+    } catch (_) {}
+    unawaited(_syncActiveTransferGuards());
+    _safeNotifyListeners();
   }
 
   AppTicketPreview parseTicket(String code) {
@@ -1440,9 +1542,11 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
         _transfers[transferId] = TransferItem(
           transferId: transferId,
           label: existing?.label ??
-              (direction == 'send'
-                  ? 'Sending #$transferId'
-                  : 'Receiving #$transferId'),
+              (transferId.startsWith('web-')
+                  ? (direction == 'send' ? 'Browser download' : 'Browser upload')
+                  : (direction == 'send'
+                      ? 'Sending #$transferId'
+                      : 'Receiving #$transferId')),
           direction: direction,
           status: TransferStatus.active,
           bytesTransferred: bytesTransferred,
@@ -1496,12 +1600,28 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
         _joinTickets.remove(transferId);
         _activeLanSends.remove(transferId);
         _autoResumeLanSends.remove(transferId);
+        final isReceivedTextClip = direction == 'receive' &&
+            outputPaths.length == 1 &&
+            isTextClipPath(outputPaths.first);
+        final webSavedName = transferId.startsWith('web-') &&
+                direction == 'receive' &&
+                !isReceivedTextClip &&
+                outputPaths.length == 1
+            ? outputPaths.first
+                .split(RegExp(r'[\\/]'))
+                .where((s) => s.isNotEmpty)
+                .lastOrNull
+            : null;
         _transfers[transferId] = TransferItem(
           transferId: transferId,
-          label: existing?.label ??
-              (direction == 'send'
-                  ? 'Sent #$transferId'
-                  : 'Received #$transferId'),
+          label: webSavedName != null
+              ? 'Browser upload • $webSavedName'
+              : (existing?.label ??
+                  (transferId.startsWith('web-')
+                      ? (direction == 'send' ? 'Browser download' : 'Browser upload')
+                      : (direction == 'send'
+                          ? 'Sent #$transferId'
+                          : 'Received #$transferId'))),
           direction: direction,
           status: TransferStatus.completed,
           bytesTransferred: totalBytes,
@@ -1518,9 +1638,6 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
           textContent: existing?.textContent,
         );
         unawaited(_persistHistory());
-        final isReceivedTextClip = direction == 'receive' &&
-            outputPaths.length == 1 &&
-            isTextClipPath(outputPaths.first);
         if (isReceivedTextClip) {
           unawaited(_consumeReceivedTextClip(transferId, outputPaths.first));
         } else {
@@ -1546,7 +1663,9 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
         final isCancel = error.toLowerCase().contains('cancel');
         final humanized = _humanizeError(error);
         final lanSend = _activeLanSends.remove(transferId);
-        if (!isCancel && _isTransientNetworkError(error)) {
+        if (!isCancel &&
+            !transferId.startsWith('web-') &&
+            _isTransientNetworkError(error)) {
           if (direction == 'receive' && _joinTickets.containsKey(transferId)) {
             _autoResumeReceives.add(transferId);
           } else if (direction == 'send' && lanSend != null && lanSend.attempts < 2) {
@@ -1653,7 +1772,8 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> _syncActiveTransferGuards() {
     final activeCount = _disposed ? 0 : activeTransferCount;
-    final hasActive = activeCount > 0;
+    final hasWebDrop = !_disposed && _activeWebDrop != null;
+    final hasActive = activeCount > 0 || hasWebDrop;
     if (hasActive == _transferGuardsEnabled) return _transferGuardsUpdate;
     _transferGuardsEnabled = hasActive;
 
@@ -1668,8 +1788,12 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
       }
       if (hasActive) {
         await _platform.startForegroundTransferService(
-          title: 'Veloce Transfer Active',
-          body: '$activeCount encrypted QUIC session(s) in progress',
+          title: activeCount > 0
+              ? 'Veloce Transfer Active'
+              : 'Veloce Browser Link Active',
+          body: activeCount > 0
+              ? '$activeCount active transfer(s) in progress'
+              : 'Serving local Browser Web Drop on Wi-Fi',
         );
       } else {
         await _platform.stopForegroundTransferService();

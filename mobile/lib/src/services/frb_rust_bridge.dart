@@ -150,6 +150,53 @@ class FrbVeloceBridge implements VeloceRustBridge {
     return frb.cancelTransfer(transferId: transferId);
   }
 
+  AppWebDropInfo _mapWebDrop(frb.MobileWebDropInfo res) {
+    return AppWebDropInfo(
+      sessionId: res.sessionId,
+      mode: res.mode,
+      url: res.url,
+      alternateUrls: res.alternateUrls,
+      port: res.port,
+      pin: res.pin,
+      fileCount: res.fileCount,
+      totalSize: res.totalSize.toInt(),
+      files: res.files
+          .map((f) => AppFileSummary(relativePath: f.relativePath, size: f.size.toInt()))
+          .toList(growable: false),
+    );
+  }
+
+  @override
+  Future<AppWebDropInfo> startWebSend({
+    required List<String> paths,
+    String? text,
+    String? pin,
+  }) async {
+    final res = await frb.startWebSend(
+      paths: paths,
+      text: text,
+      pin: pin,
+    );
+    return _mapWebDrop(res);
+  }
+
+  @override
+  Future<AppWebDropInfo> startWebReceive({
+    String? outputDir,
+    String? pin,
+  }) async {
+    final res = await frb.startWebReceive(
+      outputDir: outputDir,
+      pin: pin,
+    );
+    return _mapWebDrop(res);
+  }
+
+  @override
+  bool stopWebDrop() {
+    return frb.stopWebDrop();
+  }
+
   @override
   void shutdown() {
     frb.shutdown();
