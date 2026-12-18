@@ -246,7 +246,13 @@ class _VeloceMobileAppState extends State<VeloceMobileApp> {
                           controller: _controller,
                           onJoinedSession: () => setState(() => _tabIndex = 2),
                         ),
-                      _ => TransfersTab(controller: _controller),
+                      _ => TransfersTab(
+                          controller: _controller,
+                          onEnterCode: () {
+                            _controller.clearActionError();
+                            setState(() => _tabIndex = 1);
+                          },
+                        ),
                     },
                   ),
                 ],

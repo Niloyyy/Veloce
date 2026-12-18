@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use core_protocol::{ConnectionType, NodeId, SessionTicket, TransferProfile};
+use core_protocol::{NodeId, SessionTicket, TransferProfile};
 use core_storage::ChunkSource;
 use core_transport::{
     DiscoveryEvent, EndpointOptions, EndpointSessionOutcome, IncomingOfferDecision, LocalPeer,
@@ -690,12 +690,31 @@ impl VeloceEngine {
         };
         // Direct LAN peer pushes skip external relay DNS / STUN discovery round-trips completely
         // so the incoming offer appears on the target LAN device with zero network setup delay.
-        let is_lan_push = target_peer_node_id
+        let target_peer = if let Some(trimmed) = target_peer_node_id
             .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-        let allow_public_stun = listen.ip().is_unspecified() && !is_lan_push;
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let target_id = NodeId::parse(trimmed)?;
+            let peer = self
+                .endpoint
+                .local_peers()
+                .into_iter()
+                .find(|p| p.node_id == target_id)
+                .ok_or_else(|| {
+                    FfiError::InvalidArgument(format!("LAN peer '{trimmed}' not discovered"))
+                })?;
+            if peer.addresses.is_empty() {
+                return Err(FfiError::InvalidArgument(
+                    "LAN peer has no reachable address".into(),
+                ));
+            }
+            Some(peer)
+        } else {
+            None
+        };
 
-        let hosted = if is_lan_push {
+        let hosted = if target_peer.is_some() {
             self.endpoint
                 .host_session(Arc::clone(&source), extra_addrs, relay_hints)?
         } else {
@@ -704,7 +723,7 @@ impl VeloceEngine {
                     Arc::clone(&source),
                     extra_addrs,
                     relay_hints,
-                    allow_public_stun,
+                    listen.ip().is_unspecified(),
                 )
                 .await?
         };
@@ -727,6 +746,12 @@ impl VeloceEngine {
                 .collect(),
         };
 
+        if let Some(peer) = target_peer {
+            self.endpoint
+                .start_lan_push(hosted, peer.node_id, peer.addresses)?;
+            return Ok(result);
+        }
+
         self.managed_transfers
             .lock()
             .expect("managed_transfers lock poisoned")
@@ -742,64 +767,6 @@ impl VeloceEngine {
                     auto_resume_peer: None,
                 },
             );
-
-        // If caller picked a specific LAN peer, push directly in a non-blocking background task.
-        if let Some(peer_id_str) = target_peer_node_id {
-            let trimmed = peer_id_str.trim();
-            if !trimmed.is_empty() {
-                let target_id = NodeId::parse(trimmed)?;
-                let target_peer = self
-                    .endpoint
-                    .local_peers()
-                    .into_iter()
-                    .find(|p| p.node_id == target_id)
-                    .ok_or_else(|| {
-                        FfiError::InvalidArgument(format!("LAN peer '{trimmed}' not discovered"))
-                    })?;
-                if target_peer.addresses.is_empty() {
-                    return Err(FfiError::InvalidArgument(
-                        "LAN peer has no reachable address".into(),
-                    ));
-                }
-                let target_addrs = target_peer.addresses;
-
-                let ep = Arc::clone(&self.endpoint);
-                let tx = self.events_tx.clone();
-                let tid = result.transfer_id.clone();
-                let src = Arc::clone(&source);
-
-                tokio::spawn(async move {
-                    let _ = tx.send(EngineEvent::ConnectionTypeChanged {
-                        transfer_id: tid.clone(),
-                        peer_node_id: target_id.to_base32(),
-                        connection_type: ConnectionType::Lan.as_str().into(),
-                    });
-                    match ep
-                        .push_to_peer_addrs(Some(target_id), &target_addrs, src, ConnectionType::Lan)
-                        .await
-                    {
-                        Ok(summary) => {
-                            let _ = tx.send(EngineEvent::TransferCompleted {
-                                transfer_id: tid,
-                                direction: "send".into(),
-                                total_bytes: summary.total_bytes,
-                                total_chunks: summary.total_chunks,
-                                elapsed_ms: summary.data_elapsed_ms,
-                                average_speed_bytes_per_sec: summary.steady_state_speed_bytes_per_sec,
-                                output_paths: Vec::new(),
-                            });
-                        }
-                        Err(err) => {
-                            let _ = tx.send(EngineEvent::TransferFailed {
-                                transfer_id: tid,
-                                direction: "send".into(),
-                                error: err.to_string(),
-                            });
-                        }
-                    }
-                });
-            }
-        }
 
         Ok(result)
     }
@@ -993,6 +960,14 @@ impl VeloceEngine {
 
     /// Cancels an active or paused transfer by ID.
     pub fn cancel_transfer(&self, transfer_id: &str) -> bool {
+        if transfer_id.starts_with("web-") {
+            return self
+                .web_drop
+                .lock()
+                .expect("web_drop lock poisoned")
+                .as_ref()
+                .is_some_and(|server| server.cancel_transfer(transfer_id));
+        }
         let was_managed = self
             .managed_transfers
             .lock()

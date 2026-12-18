@@ -25,6 +25,7 @@ interface TransferCardProps {
   transfer: TransferRecord;
   onPause: (transferId: string) => void;
   onResume: (transferId: string) => void;
+  onEnterCode: () => void;
   onCancel: (transferId: string) => void;
   onRemove: (transferId: string) => void;
   onOpenFile?: (filePath: string) => void;
@@ -56,6 +57,7 @@ export const TransferCard = memo(function TransferCard({
   transfer,
   onPause,
   onResume,
+  onEnterCode,
   onCancel,
   onRemove,
   onOpenFile,
@@ -117,14 +119,16 @@ export const TransferCard = memo(function TransferCard({
           <ConnectionBadge type={transfer.connectionType} />
           {transfer.status === "active" && (
             <>
-              <button
-                className="icon-btn"
-                title="Pause transfer"
-                type="button"
-                onClick={() => onPause(transfer.transferId)}
-              >
-                <Pause size={14} />
-              </button>
+              {!transfer.transferId.startsWith("web-") && (
+                <button
+                  className="icon-btn"
+                  title="Pause transfer"
+                  type="button"
+                  onClick={() => onPause(transfer.transferId)}
+                >
+                  <Pause size={14} />
+                </button>
+              )}
               <button
                 className="icon-btn"
                 title="Cancel transfer"
@@ -176,7 +180,7 @@ export const TransferCard = memo(function TransferCard({
                 <XCircle size={17} />
               </span>
               {transfer.status === "failed" && transfer.direction === "receive" &&
-                !transfer.transferId.startsWith("stream-") && (
+                transfer.retryMode === "resume" && (
                 <button
                   className="icon-btn icon-btn-resume"
                   title="Retry transfer"
@@ -315,6 +319,11 @@ export const TransferCard = memo(function TransferCard({
       )}
 
       {transfer.error && <p className="transfer-error">{transfer.error}</p>}
+      {transfer.status === "failed" && transfer.retryMode === "code" && (
+        <button type="button" className="btn-secondary btn-sm" onClick={onEnterCode}>
+          Enter share code again
+        </button>
+      )}
     </div>
   );
 });

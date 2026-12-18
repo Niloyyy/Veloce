@@ -20,11 +20,11 @@ jobs:
         with:
           node-version: "22"
       - name: Clippy (Workspace)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Clippy (core-ffi napi-addon)
-        run: cargo clippy -p core-ffi --features napi-addon -- -D warnings
+        run: cargo clippy --locked -p core-ffi --features napi-addon -- -D warnings
       - name: Cargo Test (Workspace)
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
       - name: Build & Smoke-Test Electron napi-rs Addon & UI
         working-directory: ui
         run: |
@@ -33,6 +33,7 @@ jobs:
           npm run test:native
           npm run typecheck
           npm run build
+          node --test scripts/test-text-clip.mjs scripts/test-transfer-recovery.mjs
 
   android:
     name: Flutter Android + Rust core-mobile-ffi (cargo-ndk)

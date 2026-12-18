@@ -76,6 +76,7 @@ class TransferItem {
     this.outputPaths = const [],
     this.openUris = const [],
     this.textContent,
+    this.viaShareCode = false,
   });
 
   final String transferId;
@@ -95,6 +96,7 @@ class TransferItem {
   final List<String> outputPaths;
   final List<String> openUris;
   final String? textContent;
+  final bool viaShareCode;
 
   bool get isStreaming => transferId.startsWith('stream-');
 
@@ -125,6 +127,7 @@ class TransferItem {
         'outputPaths': outputPaths,
         'openUris': openUris,
         'textContent': textContent,
+        'viaShareCode': viaShareCode,
       };
 
   factory TransferItem.fromJson(Map<String, dynamic> json) {
@@ -160,6 +163,9 @@ class TransferItem {
               .toList(growable: false) ??
           const [],
       textContent: json['textContent'] as String?,
+      // Older history only recorded the generated ticket label.
+      viaShareCode: json['viaShareCode'] as bool? ??
+          RegExp(r'^\d+ item\(s\) via Ticket$').hasMatch(json['label'] as String? ?? ''),
     );
   }
 
@@ -199,6 +205,7 @@ class TransferItem {
       outputPaths: outputPaths ?? this.outputPaths,
       openUris: openUris ?? this.openUris,
       textContent: textContent ?? this.textContent,
+      viaShareCode: viaShareCode,
     );
   }
 }
@@ -312,7 +319,11 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
   final Set<String> _exportingTransfers = {};
   final List<String> _selectedPaths = [];
   final Map<String, String> _documentNames = {};
-  final Map<String, String> _joinTickets = {};
+  // Keep share codes in memory only. A network change can recreate the
+  // native engine without destroying this controller.
+  final Map<String, ({String code, int generation})> _joinTickets = {};
+  int _engineGeneration = 0;
+  bool canRetry(String id) => _joinTickets.containsKey(id);
   final Set<String> _autoResumeReceives = {};
   final Map<String, ({List<String> paths, String peerNodeId, int attempts})> _activeLanSends = {};
   final Map<String, ({List<String> paths, String peerNodeId, int attempts})> _autoResumeLanSends =
@@ -466,7 +477,7 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
           _activeWebDrop == null) {
         await _startEngine();
         if (current.isNotEmpty) {
-          unawaited(_tryAutoResumeInterrupted(engineRestarted: true));
+          unawaited(_tryAutoResumeInterrupted());
         }
       } else if (current.isNotEmpty && prev.isEmpty) {
         unawaited(_tryAutoResumeInterrupted());
@@ -734,6 +745,7 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
           .where((s) => s.isNotEmpty)
           .toList();
 
+      _engineGeneration++;
       _nodeInfo = await _bridge.initMobileEngine(
         deviceName: _settings.deviceName,
         downloadDir: downloadDir,
@@ -857,6 +869,19 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
       _activeSession = null;
       _activeWebDrop = null;
       await _startEngine();
+      // The previous engine can no longer deliver terminal events.
+      _transfers.updateAll((id, item) {
+        if (item.isTerminal) return item;
+        return item.copyWith(
+          status: canRetry(id) ? TransferStatus.failed : TransferStatus.cancelled,
+          error: 'The transfer session ended.',
+          speedBytesPerSec: 0,
+          etaSeconds: 0,
+        );
+      });
+      await _syncActiveTransferGuards();
+      unawaited(_persistHistory());
+      _safeNotifyListeners();
     }
   }
 
@@ -961,8 +986,9 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
         '${Directory.systemTemp.path}/veloce-clips/${DateTime.now().microsecondsSinceEpoch}',
       );
       await clipDir.create(recursive: true);
-      final clipFile = File('${clipDir.path}/$kVeloceTextClipFilename');
-      await clipFile.writeAsBytes(bytes, flush: true);
+      final id = newTextClipId();
+      final clipFile = File('${clipDir.path}/${textClipFilename(id)}');
+      await clipFile.writeAsString('${textClipHeader(id)}$trimmed', flush: true);
 
       final relays = _settings.relayHost
           .split(',')
@@ -1219,11 +1245,12 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
         outputDir: _activeReceiveOutputDir(),
         parallelStreams: null,
       );
-      _joinTickets[res.transferId] = ticketCode;
+      _joinTickets[res.transferId] = (code: ticketCode, generation: _engineGeneration);
       _autoResumeReceives.remove(res.transferId);
       _transfers[res.transferId] = TransferItem(
         transferId: res.transferId,
         label: '${res.fileCount} item(s) via Ticket',
+        viaShareCode: true,
         direction: 'receive',
         status: TransferStatus.active,
         bytesTransferred: 0,
@@ -1308,21 +1335,40 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  Future<void> resumeTransfer(String transferId) async {
+  Future<void> resumeTransfer(String transferId, {bool automatic = false}) async {
     _actionError = null;
     try {
-      final resumed = await _bridge.resumeTransfer(transferId: transferId);
-      if (resumed) {
-        final existing = _transfers[transferId];
-        if (existing != null) {
-          _transfers[transferId] = existing.copyWith(
-            status: TransferStatus.active,
-            clearError: true,
-          );
-        }
-        await _syncActiveTransferGuards();
-        _safeNotifyListeners();
+      final ticket = _joinTickets[transferId];
+      if (ticket != null && ticket.generation != _engineGeneration) {
+        await joinSession(ticket.code);
+        return;
       }
+      final resumed = await _bridge.resumeTransfer(transferId: transferId);
+      if (_disposed) return;
+      final existing = _transfers[transferId];
+      if (existing == null ||
+          (existing.status != TransferStatus.failed && existing.status != TransferStatus.paused)) {
+        return;
+      }
+      if (resumed) {
+        _transfers[transferId] = existing.copyWith(
+          status: TransferStatus.active,
+          clearError: true,
+        );
+      } else if (!automatic) {
+        _joinTickets.remove(transferId);
+        _autoResumeReceives.remove(transferId);
+        _actionError = existing.viaShareCode
+            ? 'Enter the share code again and use the same save folder to resume.'
+            : 'This session ended. Start the transfer again.';
+        _transfers[transferId] = existing.copyWith(
+          status: TransferStatus.failed,
+          error: _actionError,
+        );
+        unawaited(_persistHistory());
+      }
+      await _syncActiveTransferGuards();
+      _safeNotifyListeners();
     } catch (err) {
       _actionError = _humanizeError(err);
       _safeNotifyListeners();
@@ -1335,8 +1381,11 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
     _activeLanSends.remove(transferId);
     _autoResumeLanSends.remove(transferId);
     try {
-      _bridge.cancelTransfer(transferId: transferId);
-    } catch (_) {}
+      if (!_bridge.cancelTransfer(transferId: transferId)) return;
+    } catch (err) {
+      reportError(_humanizeError(err));
+      return;
+    }
     if (_activeSession?.transferId == transferId) {
       _activeSession = null;
     }
@@ -1418,7 +1467,6 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> _tryAutoResumeInterrupted({
     String? rediscoveredPeerNodeId,
-    bool engineRestarted = false,
   }) async {
     if (_disposed) return;
 
@@ -1426,14 +1474,7 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
     for (final tid in pendingReceives) {
       if (_disposed) return;
       _autoResumeReceives.remove(tid);
-      if (engineRestarted) {
-        final ticket = _joinTickets[tid];
-        if (ticket != null && ticket.isNotEmpty) {
-          await joinSession(ticket);
-        }
-      } else {
-        await resumeTransfer(tid);
-      }
+      await resumeTransfer(tid, automatic: true);
     }
 
     if (rediscoveredPeerNodeId != null) {
@@ -1533,7 +1574,7 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
         if (existing != null &&
             (existing.status == TransferStatus.paused ||
                 existing.status == TransferStatus.cancelled ||
-                (existing.isStreaming && existing.isTerminal))) {
+                ((existing.isStreaming || transferId.startsWith('web-')) && existing.isTerminal))) {
           return;
         }
         final initialSkipped = existing != null && existing.initialChunksVerified > 0
@@ -1559,6 +1600,7 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
           connectionType: connectionType,
           elapsedMs: elapsedMs > 0 ? elapsedMs : (existing?.elapsedMs ?? 0),
           textContent: existing?.textContent,
+          viaShareCode: existing?.viaShareCode ?? false,
         );
         final wasKnownActive =
             existing != null && existing.status == TransferStatus.active;
@@ -1602,6 +1644,7 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
         _autoResumeLanSends.remove(transferId);
         final isReceivedTextClip = direction == 'receive' &&
             outputPaths.length == 1 &&
+            !transferId.startsWith('web-recv-') &&
             isTextClipPath(outputPaths.first);
         final webSavedName = transferId.startsWith('web-') &&
                 direction == 'receive' &&
@@ -1638,16 +1681,8 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
           textContent: existing?.textContent,
         );
         unawaited(_persistHistory());
-        if (isReceivedTextClip) {
-          unawaited(_consumeReceivedTextClip(transferId, outputPaths.first));
-        } else {
-          final shouldExport = direction == 'receive' &&
-              outputPaths.isNotEmpty &&
-              (_settings.customSaveUri.startsWith('content://') ||
-                  (!_settings.hasCustomSaveFolder && _settings.exportToDownloads));
-          if (shouldExport) {
-            unawaited(_exportCompletedTransfer(transferId, outputPaths));
-          }
+        if (direction == 'receive' && outputPaths.isNotEmpty) {
+          unawaited(_finishReceivedFiles(transferId, outputPaths, isReceivedTextClip));
         }
       case AppEventTransferFailed(:final transferId, :final direction, :final error):
         final wasPendingOffer = _pendingOffers.any((o) => o.transferId == transferId);
@@ -1706,22 +1741,32 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
     _safeNotifyListeners();
   }
 
-  Future<void> _consumeReceivedTextClip(
+  Future<void> _finishReceivedFiles(
     String transferId,
-    String filePath,
+    List<String> paths,
+    bool clipCandidate,
   ) async {
+    if (clipCandidate && await _consumeReceivedTextClip(transferId, paths.single)) return;
+    if (!_disposed && (_settings.customSaveUri.startsWith('content://') ||
+        (!_settings.hasCustomSaveFolder && _settings.exportToDownloads))) {
+      await _exportCompletedTransfer(transferId, paths);
+    }
+  }
+
+  Future<bool> _consumeReceivedTextClip(String transferId, String filePath) async {
+    final id = textClipId(filePath);
+    if (id == null) return false;
+    final header = textClipHeader(id);
     try {
       final file = File(filePath);
-      if (!await file.exists()) return;
-      final stat = await file.stat();
-      if (stat.size > kMaxTextClipBytes) return;
-      final content = await file.readAsString();
-      try {
-        await file.delete();
-      } catch (_) {
-        // Ignore cleanup failures.
-      }
-      if (_disposed) return;
+      if (await FileSystemEntity.type(filePath, followLinks: false) != FileSystemEntityType.file ||
+          await file.length() > kMaxTextClipBytes + header.length) return false;
+      final raw = await file.readAsString();
+      if (!raw.startsWith(header)) return false;
+      final content = raw.substring(header.length);
+      if (content.trim().isEmpty) return false;
+      await file.delete();
+      if (_disposed) return true;
       final current = _transfers[transferId];
       if (current != null) {
         _transfers[transferId] = current.copyWith(
@@ -1733,8 +1778,11 @@ class VeloceController extends ChangeNotifier with WidgetsBindingObserver {
         await _persistHistory();
         _safeNotifyListeners();
       }
-    } catch (_) {
-      // Keep file path intact if reading fails.
+      return true;
+    } on FileSystemException {
+      return false;
+    } on FormatException {
+      return false;
     }
   }
 

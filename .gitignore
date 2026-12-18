@@ -1,7 +1,10 @@
 /target
 **/*.rs.bk
 *.pdb
-Cargo.lock
+.aws/
+.env
+.env.*
+!.env.example
 /ui/node_modules
 /ui/dist
 /ui/dist-electron

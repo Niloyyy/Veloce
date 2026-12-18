@@ -9,6 +9,7 @@
   "scripts": {
     "build:native": "node scripts/build-native.mjs",
     "build:native:release": "node scripts/build-native.mjs --release",
+    "test:clips": "npm run build:electron && node --test scripts/test-text-clip.mjs",
     "test:native": "node scripts/smoke-native.mjs",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.node.json --noEmit",
     "build:renderer": "vite build",

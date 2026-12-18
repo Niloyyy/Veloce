@@ -1,9 +1,8 @@
-export const VELOCE_TEXT_CLIP_FILENAME = "veloce-clip-message.txt";
 export const MAX_TEXT_CLIP_BYTES = 256 * 1024;
 
 export function isTextClipPath(filePath: string): boolean {
-  const base = filePath.split(/[\\/]/).pop()?.trim().toLowerCase() ?? "";
-  return base === VELOCE_TEXT_CLIP_FILENAME;
+  const base = filePath.split(/[\\/]/).pop() ?? "";
+  return /^veloce-clip-[0-9a-f]{32}\.txt$/.test(base);
 }
 
 export function extractFirstHttpUrl(text: string): string | null {

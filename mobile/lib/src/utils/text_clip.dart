@@ -1,12 +1,20 @@
-/// Wire-compatible Quick Text & Link clip utilities shared with Veloce Desktop.
-const String kVeloceTextClipFilename = 'veloce-clip-message.txt';
-const int kMaxTextClipBytes = 256 * 1024;
+import 'dart:math';
 
-bool isTextClipPath(String filePath) {
-  final normalized = filePath.replaceAll('\\', '/');
-  final base = normalized.split('/').last.trim().toLowerCase();
-  return base == kVeloceTextClipFilename;
+const int kMaxTextClipBytes = 256 * 1024;
+final _clipName = RegExp(r'^veloce-clip-([0-9a-f]{32})\.txt$');
+
+String newTextClipId() {
+  final rng = Random.secure();
+  return List.generate(16, (_) => rng.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
 }
+
+String textClipFilename(String id) => 'veloce-clip-$id.txt';
+String textClipHeader(String id) => 'Veloce-Clip/1 $id\n';
+
+String? textClipId(String filePath) =>
+    _clipName.firstMatch(filePath.replaceAll('\\', '/').split('/').last)?.group(1);
+
+bool isTextClipPath(String filePath) => textClipId(filePath) != null;
 
 String? extractFirstHttpUrl(String text) {
   final regex = RegExp(r'https?://[^\s<>"{}|\\^`\[\]]+', caseSensitive: false);

@@ -15,6 +15,7 @@ class TransferCard extends StatelessWidget {
     required this.onCancel,
     required this.onRemove,
     this.onRetry,
+    this.onEnterCode,
     this.onOpenFile,
     this.showInstallApp = false,
     this.onInstallApp,
@@ -28,6 +29,7 @@ class TransferCard extends StatelessWidget {
   final VoidCallback onCancel;
   final VoidCallback onRemove;
   final VoidCallback? onRetry;
+  final VoidCallback? onEnterCode;
   final VoidCallback? onOpenFile;
   final bool showInstallApp;
   final VoidCallback? onInstallApp;
@@ -178,11 +180,12 @@ class TransferCard extends StatelessWidget {
                   ),
                 ),
                 if (item.status == TransferStatus.active) ...[
-                  IconButton(
-                    tooltip: 'Pause transfer',
-                    icon: const Icon(Icons.pause_rounded, size: 20),
-                    onPressed: onPause,
-                  ),
+                  if (!item.transferId.startsWith('web-'))
+                    IconButton(
+                      tooltip: 'Pause transfer',
+                      icon: const Icon(Icons.pause_rounded, size: 20),
+                      onPressed: onPause,
+                    ),
                   IconButton(
                     tooltip: 'Cancel transfer',
                     icon: const Icon(Icons.close_rounded, size: 20),
@@ -224,6 +227,7 @@ class TransferCard extends StatelessWidget {
                     ),
                   if (item.status == TransferStatus.failed &&
                       item.direction == 'receive' &&
+                      !item.transferId.startsWith('web-') &&
                       onRetry != null)
                     IconButton(
                       tooltip: 'Retry transfer',
@@ -345,6 +349,15 @@ class TransferCard extends StatelessWidget {
                 style: Theme.of(context).textTheme.bodySmall,
               ),
             ],
+            if (item.status == TransferStatus.failed &&
+                item.direction == 'receive' &&
+                item.viaShareCode &&
+                onRetry == null &&
+                onEnterCode != null)
+              TextButton(
+                onPressed: onEnterCode,
+                child: const Text('Enter share code again'),
+              ),
             if (item.error != null) ...[
               const SizedBox(height: 6),
               Text(

@@ -179,6 +179,7 @@ export interface TransferRecord {
   error?: string;
   outputPaths?: string[];
   textContent?: string;
+  retryMode?: "resume" | "code";
 }
 
 export interface SharedDesktopPayload {

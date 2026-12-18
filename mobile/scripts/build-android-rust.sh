@@ -38,7 +38,7 @@ echo "[veloce-mobile] Building core-mobile-ffi (${PROFILE}) for Android ABIs: ${
   cargo ndk \
     "${NDK_TARGETS[@]}" \
     -o "${JNILIBS_DIR}" \
-    build -p core-mobile-ffi "${CARGO_FLAGS[@]}"
+    build --locked -p core-mobile-ffi "${CARGO_FLAGS[@]}"
 )
 
 ls -lh "${JNILIBS_DIR}"/*/*.so 2>/dev/null || true

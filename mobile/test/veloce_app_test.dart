@@ -22,6 +22,8 @@ class FakeRustBridge implements VeloceRustBridge {
   final StreamController<AppEngineEvent> events = StreamController.broadcast();
   final List<String> pausedIds = [];
   final List<String> resumedIds = [];
+  final List<String> joinedCodes = [];
+  bool resumeAvailable = true;
   final List<String> acceptedIds = [];
   List<String>? lastSentPaths;
   List<String>? lastWebSendPaths;
@@ -80,6 +82,7 @@ class FakeRustBridge implements VeloceRustBridge {
     String? outputDir,
     int? parallelStreams,
   }) async {
+    joinedCodes.add(ticketCode);
     return const AppJoinSessionResult(
       transferId: 'tr2',
       totalSize: 4096,
@@ -122,6 +125,7 @@ class FakeRustBridge implements VeloceRustBridge {
   @override
   Future<bool> resumeTransfer({required String transferId}) async {
     resumedIds.add(transferId);
+    if (!resumeAvailable) return false;
     events.add(AppEventTransferResumed(transferId: transferId, direction: 'receive'));
     return true;
   }
@@ -795,7 +799,8 @@ void main() {
   });
 
   test('text clip helpers identify clips, extract links, and build labels', () {
-    expect(isTextClipPath('/tmp/veloce-clip-message.txt'), isTrue);
+    expect(isTextClipPath('/tmp/veloce-clip-message.txt'), isFalse);
+    expect(isTextClipPath(textClipFilename(newTextClipId())), isTrue);
     expect(isTextClipPath('/tmp/report.txt'), isFalse);
     expect(
       extractFirstHttpUrl('Check out https://github.com/Niloyyy/Veloce!'),
@@ -804,6 +809,38 @@ void main() {
     expect(extractFirstHttpUrl('just plain text'), isNull);
     expect(formatTextClipLabel('https://example.com'), startsWith('Link:'));
     expect(formatTextClipLabel('wifi-pass-123'), startsWith('Text:'));
+  });
+
+  test('ordinary documents and mismatched clips are preserved and exported', () async {
+    SharedPreferences.setMockInitialValues({});
+    final platform = RecordingPlatformService();
+    final ctrl = VeloceController(
+      bridge: FakeRustBridge(),
+      platformService: platform,
+      enableWakelock: false,
+    );
+    addTearDown(ctrl.dispose);
+    final dir = await Directory.systemTemp.createTemp('clip_documents_');
+    addTearDown(() => dir.delete(recursive: true));
+    for (final name in ['veloce-clip-message.txt', textClipFilename(newTextClipId())]) {
+      final file = File('${dir.path}/$name');
+      await file.writeAsString('ordinary document');
+      ctrl.handleEngineEvent(AppEventTransferCompleted(
+        transferId: name,
+        direction: 'receive',
+        totalBytes: 17,
+        totalChunks: 1,
+        elapsedMs: 10,
+        averageSpeedBytesPerSec: 1700,
+        outputPaths: [file.path],
+      ));
+      for (var i = 0; i < 40 && !platform.exportedBatches.any((b) => b.contains(file.path)); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(await file.readAsString(), 'ordinary document');
+      expect(platform.exportedBatches.last, [file.path]);
+      expect(ctrl.transfers.firstWhere((t) => t.transferId == name).textContent, isNull);
+    }
   });
 
   test('VeloceController auto-accepts trusted Ed25519 peers and reads received text clips',
@@ -839,6 +876,8 @@ void main() {
     expect(fake.acceptedIds, ['offer1']);
     expect(ctrl.isPeerTrusted('trusted_ed25519_key_abc'), isTrue);
 
+    const id = '0123456789abcdef0123456789abcdef';
+    const filename = 'veloce-clip-$id.txt';
     // 2. Subsequent offer from the same Ed25519 Node ID auto-accepts immediately!
     ctrl.handleEngineEvent(
       const AppEventIncomingOffer(
@@ -848,7 +887,7 @@ void main() {
         senderName: 'ThinkPad X1',
         fileCount: 1,
         totalSize: 32,
-        files: [AppFileSummary(relativePath: kVeloceTextClipFilename, size: 32)],
+        files: [AppFileSummary(relativePath: filename, size: 32)],
         connectionType: 'LAN',
       ),
     );
@@ -857,8 +896,8 @@ void main() {
 
     // 3. Completing a received text clip reads textContent, cleans temp file, and skips Downloads export.
     final tmpDir = await Directory.systemTemp.createTemp('veloce_clip_test_');
-    final clipFile = File('${tmpDir.path}/$kVeloceTextClipFilename');
-    await clipFile.writeAsString('https://veloce.dev/demo');
+    final clipFile = File('${tmpDir.path}/$filename');
+    await clipFile.writeAsString('Veloce-Clip/1 $id\nhttps://veloce.dev/demo');
 
     ctrl.handleEngineEvent(
       AppEventTransferCompleted(
@@ -1210,6 +1249,68 @@ void main() {
     ));
     await Future<void>.delayed(Duration.zero);
     expect(fake.lastSentPaths, ['/tmp/movie.mp4']);
+  });
+
+  testWidgets('restored downloads request a new code instead of retrying an expired session',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final fake = FakeRustBridge();
+    VeloceController controller() => VeloceController(
+      bridge: fake,
+      platformService: RecordingPlatformService(),
+      enableWakelock: false,
+    );
+    final first = controller();
+    await first.joinSession('veloce1privatecode');
+    first.handleEngineEvent(const AppEventTransferFailed(
+      transferId: 'tr2', direction: 'receive', error: 'Disconnected',
+    ));
+    expect(first.canRetry('tr2'), isTrue);
+    await tester.pump();
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getString('veloce.transferHistory'), isNot(contains('veloce1privatecode')));
+    first.dispose();
+
+    final restored = controller();
+    addTearDown(restored.dispose);
+    await tester.runAsync(restored.initialize);
+    expect(restored.canRetry('tr2'), isFalse);
+    await tester.pumpWidget(VeloceMobileApp(controller: restored));
+    await tester.tap(find.text('Transfers'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Retry transfer'), findsNothing);
+    await tester.tap(find.text('Enter share code again'));
+    await tester.pumpAndSettle();
+    expect(find.byType(ReceiveTab), findsOneWidget);
+    expect(fake.resumedIds, isEmpty);
+    expect(fake.joinedCodes, ['veloce1privatecode']);
+  });
+
+  test('retry after engine restart rejoins once and reports a missing live session', () async {
+    SharedPreferences.setMockInitialValues({});
+    final fake = FakeRustBridge();
+    final ctrl = VeloceController(
+      bridge: fake,
+      platformService: RecordingPlatformService(),
+      enableWakelock: false,
+    );
+    addTearDown(ctrl.dispose);
+    await ctrl.initialize();
+    await ctrl.joinSession('veloce1inmemory');
+    const failure = AppEventTransferFailed(
+      transferId: 'tr2', direction: 'receive', error: 'Interrupted',
+    );
+    ctrl.handleEngineEvent(failure);
+    await ctrl.updateSettings(ctrl.settings.copyWith(deviceName: 'Restart device'));
+    await ctrl.resumeTransfer('tr2');
+    expect(fake.joinedCodes, ['veloce1inmemory', 'veloce1inmemory']);
+    expect(ctrl.transfers.single.status, TransferStatus.active);
+    ctrl.handleEngineEvent(failure);
+    fake.resumeAvailable = false;
+    await ctrl.resumeTransfer('tr2');
+    expect(ctrl.canRetry('tr2'), isFalse);
+    expect(ctrl.actionError, contains('share code again'));
+    expect(ctrl.transfers.single.status, TransferStatus.failed);
   });
 
   test('VeloceController Browser Web Drop opens Android documents zero-copy and guards lifecycle',

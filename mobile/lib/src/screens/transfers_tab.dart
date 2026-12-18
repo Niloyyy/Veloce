@@ -4,9 +4,10 @@ import '../state/veloce_controller.dart';
 import '../widgets/transfer_card.dart';
 
 class TransfersTab extends StatelessWidget {
-  const TransfersTab({super.key, required this.controller});
+  const TransfersTab({super.key, required this.controller, this.onEnterCode});
 
   final VeloceController controller;
+  final VoidCallback? onEnterCode;
 
   Future<void> _pickAppToInstall(
     BuildContext context,
@@ -106,7 +107,10 @@ class TransfersTab extends StatelessWidget {
                 onResume: () => controller.resumeTransfer(item.transferId),
                 onCancel: () => controller.cancelTransfer(item.transferId),
                 onRemove: () => controller.removeTransfer(item.transferId),
-                onRetry: item.isStreaming ? null : () => controller.resumeTransfer(item.transferId),
+                onRetry: controller.canRetry(item.transferId)
+                    ? () => controller.resumeTransfer(item.transferId)
+                    : null,
+                onEnterCode: onEnterCode,
                 onOpenFile: openIndex < 0
                     ? null
                     : () => controller.openTransferFile(item, fileIndex: openIndex),

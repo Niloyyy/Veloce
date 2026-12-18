@@ -27,6 +27,7 @@ import type {
   WebDropInfo,
 } from "./types/veloce";
 import { formatTextClipLabel, isTextClipPath } from "./utils/textClip";
+import { afterEngineReset } from "./utils/transferRecovery";
 import { nextThemeId, themeLabel } from "./utils/themes";
 
 type ActiveTab = "send" | "receive";
@@ -90,12 +91,7 @@ function loadSavedHistory(): Record<string, TransferRecord> {
     const out: Record<string, TransferRecord> = {};
     for (const item of parsed.slice(-HISTORY_LIMIT)) {
       if (item && typeof item.transferId === "string" && item.transferId.length > 0) {
-        out[item.transferId] = {
-          ...item,
-          status: item.status === "active" ? "cancelled" : item.status,
-          speedBytesPerSec: 0,
-          etaSeconds: 0,
-        };
+        out[item.transferId] = afterEngineReset(item);
       }
     }
     return out;
@@ -299,7 +295,7 @@ export function App() {
                   existing &&
                   (existing.status === "paused" ||
                     existing.status === "cancelled" ||
-                    (p.transferId.startsWith("stream-") && existing.status !== "active"))
+                    (/^(stream|web)-/.test(p.transferId) && existing.status !== "active"))
                 ) {
                   continue;
                 }
@@ -324,6 +320,7 @@ export function App() {
                         ? "Sending files"
                         : "Receiving files"),
                   direction: p.direction,
+                  retryMode: existing?.retryMode,
                   status: "active",
                   bytesTransferred: p.bytesTransferred,
                   totalBytes: p.totalBytes,
@@ -382,6 +379,7 @@ export function App() {
         const isReceivedTextClip =
           evt.direction === "receive" &&
           evt.outputPaths.length === 1 &&
+          !evt.transferId.startsWith("web-recv-") &&
           isTextClipPath(evt.outputPaths[0]);
 
         setTransfers((prev) => {
@@ -493,7 +491,7 @@ export function App() {
           const lanSend = activeLanSendsRef.current.get(evt.transferId);
           activeLanSendsRef.current.delete(evt.transferId);
           if (!isCancel && !evt.transferId.startsWith("web-") && isTransientNetworkError(evt.error)) {
-            if (evt.direction === "receive") {
+            if (evt.direction === "receive" && existing?.retryMode === "resume") {
               interruptedReceivesRef.current.add(evt.transferId);
             } else if (evt.direction === "send" && lanSend && lanSend.attempts < 2) {
               interruptedLanSendsRef.current.set(evt.transferId, {
@@ -511,6 +509,7 @@ export function App() {
               label: existing?.label ?? "Transfer",
               direction: evt.direction,
               status: isCancel ? "cancelled" : "failed",
+              retryMode: isCancel ? undefined : existing?.retryMode,
               bytesTransferred: existing?.bytesTransferred ?? 0,
               totalBytes: existing?.totalBytes ?? 0,
               chunksVerified: existing?.chunksVerified ?? 0,
@@ -840,6 +839,7 @@ export function App() {
         [res.transferId]: {
           transferId: res.transferId,
           label: `${res.fileCount} ${res.fileCount === 1 ? "file" : "files"}`,
+          retryMode: "resume",
           direction: "receive",
           status: "active",
           bytesTransferred: 0,
@@ -894,6 +894,11 @@ export function App() {
       setStatus(result.status);
       setOutputDir(result.settings.downloadDir);
       if (engineChanged) {
+        interruptedReceivesRef.current.clear();
+        pendingProgressRef.current.clear();
+        setTransfers((prev) => Object.fromEntries(
+          Object.entries(prev).map(([id, item]) => [id, afterEngineReset(item)]),
+        ));
         setActiveSession(null);
         setActiveWebDrop(null);
       }
@@ -944,20 +949,27 @@ export function App() {
     await window.veloce?.pauseTransfer(transferId);
   }, []);
 
-  const handleResumeTransfer = useCallback(async (transferId: string) => {
+  const handleEnterCode = useCallback(() => {
+    setIncomingTicketDraft(null);
+    setTab("receive");
+    setBannerError("Enter the share code again and use the same save folder to resume.");
+    requestAnimationFrame(() => document.getElementById("ticket-input")?.focus());
+  }, []);
+
+  const handleResumeTransfer = useCallback(async (transferId: string, automatic = false) => {
     interruptedReceivesRef.current.delete(transferId);
     setBannerError(null);
     try {
       const ok = await window.veloce?.resumeTransfer(transferId);
-      if (ok) {
+      // TransferResumed drives the active state. A false result can also
+      // mean the engine has already resumed on peer rediscovery.
+      if (!ok && !automatic) {
         setTransfers((prev) => {
-          const existing = prev[transferId];
-          if (!existing) return prev;
-          return {
-            ...prev,
-            [transferId]: { ...existing, status: "active", error: undefined },
-          };
+          const item = prev[transferId];
+          if (!item || (item.status !== "failed" && item.status !== "paused")) return prev;
+          return { ...prev, [transferId]: afterEngineReset(item) };
         });
+        setBannerError("This session is unavailable. Enter the share code again or ask the sender to resend.");
       }
     } catch (err) {
       setBannerError(humanizeError(err));
@@ -968,7 +980,12 @@ export function App() {
     interruptedReceivesRef.current.delete(transferId);
     activeLanSendsRef.current.delete(transferId);
     interruptedLanSendsRef.current.delete(transferId);
-    await window.veloce?.cancelTransfer(transferId);
+    try {
+      if (!(await window.veloce?.cancelTransfer(transferId))) return;
+    } catch (err) {
+      setBannerError(humanizeError(err));
+      return;
+    }
     setActiveSession((prev) => (prev?.transferId === transferId ? null : prev));
     setTransfers((prev) => {
       const existing = prev[transferId];
@@ -1017,7 +1034,7 @@ export function App() {
       const receiveIds = Array.from(interruptedReceivesRef.current);
       for (const tid of receiveIds) {
         interruptedReceivesRef.current.delete(tid);
-        void handleResumeTransfer(tid);
+        void handleResumeTransfer(tid, true);
       }
       if (rediscoveredPeerNodeId) {
         for (const [tid, entry] of Array.from(interruptedLanSendsRef.current.entries())) {
@@ -1249,6 +1266,7 @@ export function App() {
                     transfer={tr}
                     onPause={handlePauseTransfer}
                     onResume={handleResumeTransfer}
+                    onEnterCode={handleEnterCode}
                     onCancel={handleCancelTransfer}
                     onRemove={handleRemoveTransfer}
                     onOpenFile={handleOpenFile}

@@ -29,9 +29,9 @@ use crate::nat::NatCoordinator;
 use crate::port_map::{try_map_udp_port, PortMappingLease};
 use crate::streaming::{self, StreamFile, StreamInput, StreamOffer};
 use crate::transfer::{
-    graceful_close, run_receiver_session_with_lan_lane, run_sender_session_with_lan_lane,
-    send_and_receive_hello, TransferDirection, TransferProgress, TransferSummary,
-    DEFAULT_PARALLEL_STREAMS,
+    graceful_close, run_controlled_sender, run_receiver_session_with_lan_lane,
+    run_sender_session_with_lan_lane, send_and_receive_hello, TransferDirection, TransferProgress,
+    TransferSummary, DEFAULT_PARALLEL_STREAMS,
 };
 
 /// Decision returned by the application / UI for an incoming LAN push transfer offer.
@@ -1026,17 +1026,68 @@ impl VeloceEndpoint {
         let transfer_id = hex::encode(&source.manifest().session_id[..8]);
         let cancel = self.prepare_transfer_cancellation(&transfer_id);
         let result = self
-            .connect_lan_peer(target_node_id, target_addrs, false)
+            .push_indexed(
+                target_node_id,
+                target_addrs,
+                source,
+                connection_type,
+                cancel,
+                None,
+            )
             .await;
-        let conn = match result {
-            Ok(connection) => connection,
-            Err(error) => {
-                self.active_cancellations
-                    .lock()
-                    .expect("cancellations lock poisoned")
-                    .remove(&transfer_id);
-                return Err(error);
-            }
+        self.active_cancellations
+            .lock()
+            .expect("cancellations lock poisoned")
+            .remove(&transfer_id);
+        result
+    }
+
+    /// Register controls before returning to the UI, including while dialing
+    /// and awaiting approval. The push uses the hosted session's own token.
+    pub fn start_lan_push(
+        self: &Arc<Self>,
+        hosted: HostedSession,
+        target: NodeId,
+        addresses: Vec<SocketAddr>,
+    ) -> Result<()> {
+        let id = hosted.transfer_id;
+        let direction = TransferDirection::Send;
+        let pause = self.register_stream(&id, direction)?;
+        let endpoint = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = endpoint.conn_changed_tx.send(TransferConnectionChanged {
+                transfer_id: id.clone(),
+                peer_node_id: target,
+                connection_type: ConnectionType::Lan,
+            });
+            let result = endpoint
+                .push_indexed(
+                    Some(target),
+                    &addresses,
+                    hosted.source,
+                    ConnectionType::Lan,
+                    hosted.cancel,
+                    Some(pause),
+                )
+                .await;
+            endpoint.finish_stream(id, direction, result);
+        });
+        Ok(())
+    }
+
+    async fn push_indexed(
+        &self,
+        target_node_id: Option<NodeId>,
+        target_addrs: &[SocketAddr],
+        source: Arc<ChunkSource>,
+        connection_type: ConnectionType,
+        cancel: CancellationToken,
+        pause: Option<watch::Receiver<bool>>,
+    ) -> Result<TransferSummary> {
+        let transfer_id = hex::encode(&source.manifest().session_id[..8]);
+        let conn = tokio::select! {
+            _ = cancel.cancelled() => return Err(TransportError::Cancelled("cancelled by sender".into())),
+            result = self.connect_lan_peer(target_node_id, target_addrs, false) => result?,
         };
         let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await?;
         let mut sm = HandshakeStateMachine::new(SessionRole::Sender, None);
@@ -1053,8 +1104,8 @@ impl VeloceEndpoint {
         .await?;
 
         let ct = Arc::new(Mutex::new(connection_type));
-        let summary = run_sender_session_with_lan_lane(
-            transfer_id.clone(),
+        let summary = run_controlled_sender(
+            transfer_id,
             conn.clone(),
             ctrl_send,
             ctrl_recv,
@@ -1065,13 +1116,10 @@ impl VeloceEndpoint {
             ct,
             Some(self.progress_tx.clone()),
             cancel,
+            pause,
         )
         .await;
 
-        self.active_cancellations
-            .lock()
-            .expect("cancellations lock poisoned")
-            .remove(&transfer_id);
         graceful_close(&conn).await;
         summary
     }

@@ -35,7 +35,7 @@ jobs:
       - name: Build veloce-cli & veloce-relay (release)
         env:
           VELOCE_DEFAULT_RELAY: ${{ vars.VELOCE_DEFAULT_RELAY }}
-        run: cargo build --release -p veloce-cli -p veloce-relay
+        run: cargo build --locked --release -p veloce-cli -p veloce-relay
       - name: Package Unix archives
         if: runner.os != 'Windows'
         run: |

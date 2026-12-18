@@ -11,7 +11,7 @@ const isOffline =
   process.argv.includes("--offline") || process.env.CARGO_NET_OFFLINE === "true";
 const profile = isRelease ? "release" : "debug";
 
-const cargoArgs = ["build", "-p", "core-ffi", "--features", "napi-addon"];
+const cargoArgs = ["build", "--locked", "-p", "core-ffi", "--features", "napi-addon"];
 if (isOffline) {
   cargoArgs.push("--offline");
 }

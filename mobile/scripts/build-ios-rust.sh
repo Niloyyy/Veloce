@@ -33,7 +33,7 @@ EOF
 echo "[veloce-mobile] Building core-mobile-ffi (release) for aarch64-apple-ios..."
 (
   cd "${REPO_ROOT}"
-  cargo build -p core-mobile-ffi --release --target aarch64-apple-ios
+  cargo build --locked -p core-mobile-ffi --release --target aarch64-apple-ios
 )
 
 LIB_DEVICE="${REPO_ROOT}/target/aarch64-apple-ios/release/libcore_mobile_ffi.a"

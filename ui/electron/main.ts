@@ -10,11 +10,11 @@ import {
   shell,
   Tray,
 } from "electron";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { detectHardwareModelName } from "./deviceName";
+import { createTextClip, readTextClip } from "./textClip";
 
 interface NativeClient {
   nodeInfoJson(): string;
@@ -96,9 +96,6 @@ export interface DesktopSettings {
   runInBackground: boolean;
   trustedPeers: TrustedPeer[];
 }
-
-const TEXT_CLIP_FILENAME = "veloce-clip-message.txt";
-const MAX_TEXT_CLIP_BYTES = 256 * 1024;
 
 interface PersistedDesktopSettings extends DesktopSettings {
   deviceNameCustom?: boolean;
@@ -772,49 +769,8 @@ function registerIpcHandlers(): void {
     return res.canceled ? null : res.filePaths[0] ?? null;
   });
 
-  ipcMain.handle("veloce:createTextClip", (_event, text: string) => {
-    if (typeof text !== "string" || text.trim().length === 0) {
-      throw new Error("Text message cannot be empty");
-    }
-    const buf = Buffer.from(text, "utf8");
-    if (buf.byteLength > MAX_TEXT_CLIP_BYTES) {
-      throw new Error("Quick text clip exceeds 256 KB limit");
-    }
-    const clipDir = path.join(
-      os.tmpdir(),
-      "veloce-clips",
-      crypto.randomBytes(8).toString("hex"),
-    );
-    fs.mkdirSync(clipDir, { recursive: true });
-    const filePath = path.join(clipDir, TEXT_CLIP_FILENAME);
-    fs.writeFileSync(filePath, buf);
-    return { path: filePath, bytes: buf.byteLength };
-  });
-
-  ipcMain.handle("veloce:readTextClip", (_event, filePath: string) => {
-    if (typeof filePath !== "string" || filePath.trim().length === 0) {
-      return null;
-    }
-    const base = path.basename(filePath).toLowerCase();
-    if (base !== TEXT_CLIP_FILENAME) {
-      return null;
-    }
-    try {
-      const stat = fs.statSync(filePath);
-      if (!stat.isFile() || stat.size > MAX_TEXT_CLIP_BYTES) {
-        return null;
-      }
-      const content = fs.readFileSync(filePath, "utf8");
-      try {
-        fs.unlinkSync(filePath);
-      } catch {
-        // Keep best-effort cleanup non-fatal.
-      }
-      return content;
-    } catch {
-      return null;
-    }
-  });
+  ipcMain.handle("veloce:createTextClip", (_event, text: string) => createTextClip(text));
+  ipcMain.handle("veloce:readTextClip", (_event, filePath: string) => readTextClip(filePath));
 
   ipcMain.handle("veloce:openPath", async (_event, filePath: string) => {
     if (typeof filePath !== "string" || filePath.trim().length === 0) {

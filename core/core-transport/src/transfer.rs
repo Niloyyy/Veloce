@@ -14,7 +14,7 @@ use core_protocol::{
 use core_storage::{ChunkAssembler, ChunkBitfield, ChunkSource};
 use quinn::Connection;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -133,6 +133,53 @@ pub async fn run_sender_session(
 pub async fn run_sender_session_with_lan_lane(
     transfer_id: String,
     conn: Connection,
+    ctrl_send: quinn::SendStream,
+    ctrl_recv: quinn::RecvStream,
+    sm: HandshakeStateMachine,
+    source: Arc<ChunkSource>,
+    sender_name: String,
+    lan_lane: Option<&LanTcpLane>,
+    connection_type_rx: Arc<Mutex<ConnectionType>>,
+    progress_tx: Option<mpsc::UnboundedSender<TransferProgress>>,
+    cancel: CancellationToken,
+) -> Result<TransferSummary> {
+    run_controlled_sender(
+        transfer_id,
+        conn,
+        ctrl_send,
+        ctrl_recv,
+        sm,
+        source,
+        sender_name,
+        lan_lane,
+        connection_type_rx,
+        progress_tx,
+        cancel,
+        None,
+    )
+    .await
+}
+
+// All data lanes share a live pause signal. Keep the control connection open
+// so resume needs neither a second offer nor a new transfer ID.
+async fn can_send(pause: &mut Option<watch::Receiver<bool>>, cancel: &CancellationToken) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
+    let Some(rx) = pause else { return true };
+    if !*rx.borrow() {
+        return true;
+    }
+    tokio::select! {
+        _ = cancel.cancelled() => false,
+        ready = rx.wait_for(|paused| !*paused) => ready.is_ok(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_controlled_sender(
+    transfer_id: String,
+    conn: Connection,
     mut ctrl_send: quinn::SendStream,
     mut ctrl_recv: quinn::RecvStream,
     mut sm: HandshakeStateMachine,
@@ -142,6 +189,7 @@ pub async fn run_sender_session_with_lan_lane(
     connection_type_rx: Arc<Mutex<ConnectionType>>,
     progress_tx: Option<mpsc::UnboundedSender<TransferProgress>>,
     cancel: CancellationToken,
+    pause: Option<watch::Receiver<bool>>,
 ) -> Result<TransferSummary> {
     let manifest = source.manifest().clone();
     let total_bytes = manifest.total_size;
@@ -164,8 +212,10 @@ pub async fn run_sender_session_with_lan_lane(
     write_frame(&mut ctrl_send, &offer, MAX_CONTROL_FRAME_SIZE).await?;
 
     // Wait for Accept, Reject, or Cancel on control stream.
-    let accept_msg: ControlMessage = read_frame(&mut ctrl_recv, MAX_CONTROL_FRAME_SIZE)
-        .await?
+    let accept_msg: ControlMessage = tokio::select! {
+        _ = cancel.cancelled() => return Err(TransportError::Cancelled("cancelled by sender".into())),
+        frame = read_frame(&mut ctrl_recv, MAX_CONTROL_FRAME_SIZE) => frame?,
+    }
         .ok_or_else(|| {
             TransportError::Connection("control stream closed before acceptance".into())
         })?;
@@ -242,6 +292,7 @@ pub async fn run_sender_session_with_lan_lane(
     // Spawn data-stream serving loop handling pipelined parallel chunk requests concurrently.
     let serve_cancel = cancel.child_token();
     let serve_cancel_bg = serve_cancel.clone();
+    let _cancel_on_exit = serve_cancel.clone().drop_guard();
     let serve_conn = conn.clone();
     let serve_source = Arc::clone(&source);
     let serve_bytes = Arc::clone(&bytes_sent);
@@ -264,6 +315,7 @@ pub async fn run_sender_session_with_lan_lane(
                     let tid = serve_id.clone();
                     let ct = Arc::clone(&serve_conn_type);
                     let stream_cancel = serve_cancel_bg.clone();
+                    let pause = pause.clone();
 
                     tokio::spawn(async move {
                         serve_lan_tls_stream(
@@ -279,6 +331,7 @@ pub async fn run_sender_session_with_lan_lane(
                             tid,
                             ct,
                             stream_cancel,
+                            pause,
                         )
                         .await;
                     });
@@ -296,8 +349,10 @@ pub async fn run_sender_session_with_lan_lane(
                     let tid = serve_id.clone();
                     let ct = Arc::clone(&serve_conn_type);
                     let stream_cancel = serve_cancel_bg.clone();
+                    let pause = pause.clone();
 
                     tokio::spawn(async move {
+                        let mut pause = pause;
                         if src.has_active_mmaps() {
                             // Zero-copy inline fast path for memory-mapped desktop files:
                             // slices `Bytes` directly from `Arc<Mmap>` without `spawn_blocking` or `memcpy`.
@@ -317,7 +372,7 @@ pub async fn run_sender_session_with_lan_lane(
 
                                 write_vec.clear();
                                 for idx in indices {
-                                    if stream_cancel.is_cancelled() {
+                                    if !can_send(&mut pause, &stream_cancel).await {
                                         break;
                                     }
                                     let chunk_start = *first_chunk.get_or_init(Instant::now);
@@ -404,6 +459,7 @@ pub async fn run_sender_session_with_lan_lane(
                             let (pf_tx, mut pf_rx) = mpsc::channel::<PrefetchItem>(6);
                             let reader_src = Arc::clone(&src);
                             let reader_cancel = stream_cancel.clone();
+                            let mut reader_pause = pause.clone();
                             let reader_first = Arc::clone(&first_chunk);
 
                             let req_reader = tokio::spawn(async move {
@@ -422,7 +478,7 @@ pub async fn run_sender_session_with_lan_lane(
                                         _ => continue,
                                     };
                                     for idx in indices {
-                                        if reader_cancel.is_cancelled() {
+                                        if !can_send(&mut reader_pause, &reader_cancel).await {
                                             return;
                                         }
                                         reader_first.get_or_init(Instant::now);
@@ -437,7 +493,7 @@ pub async fn run_sender_session_with_lan_lane(
                             });
 
                             while let Some((idx, handle)) = pf_rx.recv().await {
-                                if stream_cancel.is_cancelled() {
+                                if !can_send(&mut pause, &stream_cancel).await {
                                     break;
                                 }
                                 let chunk_start = *first_chunk.get_or_init(Instant::now);
@@ -1177,6 +1233,7 @@ async fn serve_lan_tls_stream(
     tid: String,
     ct: Arc<Mutex<ConnectionType>>,
     stream_cancel: CancellationToken,
+    mut pause: Option<watch::Receiver<bool>>,
 ) {
     let mut write_vec: Vec<Bytes> = Vec::with_capacity(16);
     while !stream_cancel.is_cancelled() {
@@ -1194,7 +1251,7 @@ async fn serve_lan_tls_stream(
         write_vec.clear();
         if src.has_active_mmaps() {
             for idx in indices {
-                if stream_cancel.is_cancelled() {
+                if !can_send(&mut pause, &stream_cancel).await {
                     break;
                 }
                 let chunk_start = *first_chunk.get_or_init(Instant::now);
@@ -1264,7 +1321,7 @@ async fn serve_lan_tls_stream(
             // Mobile / unmapped `pread` path: kick off all requested chunk reads in parallel!
             let mut handles = Vec::with_capacity(indices.len());
             for idx in indices {
-                if stream_cancel.is_cancelled() {
+                if !can_send(&mut pause, &stream_cancel).await {
                     break;
                 }
                 first_chunk.get_or_init(Instant::now);
@@ -1272,7 +1329,7 @@ async fn serve_lan_tls_stream(
                 handles.push((idx, tokio::task::spawn_blocking(move || s.read_chunk_bytes(idx))));
             }
             for (idx, handle) in handles {
-                if stream_cancel.is_cancelled() {
+                if !can_send(&mut pause, &stream_cancel).await {
                     return;
                 }
                 let chunk_start = *first_chunk.get_or_init(Instant::now);

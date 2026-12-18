@@ -313,6 +313,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_one_web_upload_discards_only_its_partial_file() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+        use tokio::time::timeout;
+
+        let dst = tempdir().unwrap();
+        let engine = VeloceEngine::init(EngineConfigDto {
+            device_name: "WebDrop".into(),
+            bind_addr: Some("127.0.0.1:0".into()),
+            enable_mdns: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut events = engine.subscribe_events();
+        let server = engine
+            .start_web_receive(dst.path().display().to_string(), None)
+            .await
+            .unwrap();
+        let token = server.url.rsplit('/').next().unwrap();
+        let mut uploads = Vec::new();
+        for name in ["discard.bin", "keep.bin"] {
+            let mut socket = TcpStream::connect(("127.0.0.1", server.port))
+                .await
+                .unwrap();
+            let header = format!("POST /{token}/upload HTTP/1.1\r\nHost: localhost\r\nX-File-Name: {name}\r\nContent-Length: 262145\r\n\r\n");
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(&vec![7; 262144]).await.unwrap();
+            let evt = timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let EngineEvent::TransferProgress { transfer_id, .. } = evt else {
+                panic!("{evt:?}")
+            };
+            uploads.push((transfer_id, socket));
+        }
+        let (keep_id, mut keep) = uploads.pop().unwrap();
+        let (discard_id, mut discard) = uploads.pop().unwrap();
+        assert_ne!(keep_id, discard_id);
+        assert!(engine.cancel_transfer(&discard_id));
+        assert!(!engine.cancel_transfer(&discard_id));
+        let evt = timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(evt, EngineEvent::TransferFailed { transfer_id, error, .. }
+            if transfer_id == discard_id && error.contains("cancel"))
+        );
+        let mut response = Vec::new();
+        let _ = timeout(Duration::from_secs(5), discard.read_to_end(&mut response))
+            .await
+            .unwrap();
+        assert!(response.is_empty());
+        keep.write_all(&[9]).await.unwrap();
+        timeout(Duration::from_secs(5), keep.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+        assert!(!engine.cancel_transfer(&keep_id));
+        assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 1);
+        let saved = fs::read(dst.path().join("keep.bin")).unwrap();
+        assert_eq!(saved.len(), 262145);
+        assert_eq!(saved.last(), Some(&9));
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn stopping_web_drop_ends_uploads_and_restarting_uses_fresh_ids() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpStream;
+        use tokio::time::timeout;
+
+        let dst = tempdir().unwrap();
+        let engine = VeloceEngine::init(EngineConfigDto {
+            device_name: "WebDrop".into(),
+            bind_addr: Some("127.0.0.1:0".into()),
+            enable_mdns: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut events = engine.subscribe_events();
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..2 {
+            let server = engine
+                .start_web_receive(dst.path().display().to_string(), None)
+                .await
+                .unwrap();
+            let token = server.url.rsplit('/').next().unwrap();
+            let mut socket = TcpStream::connect(("127.0.0.1", server.port)).await.unwrap();
+            let header = format!("POST /{token}/upload HTTP/1.1\r\nHost: localhost\r\nX-File-Name: test.bin\r\nContent-Length: 262145\r\n\r\n");
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(&vec![5; 262144]).await.unwrap();
+            let evt = timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+            let EngineEvent::TransferProgress { transfer_id: id, .. } = evt else {
+                panic!("{evt:?}");
+            };
+            assert!(ids.insert(id.clone()), "reused history ID {id}");
+            assert!(engine.stop_web_drop());
+            let evt = timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+            assert!(matches!(evt, EngineEvent::TransferFailed { transfer_id, error, .. }
+                if transfer_id == id && error.contains("cancel")));
+            assert!(!dst.path().join("test.bin").exists());
+        }
+        engine.shutdown();
+    }
+
+    #[tokio::test]
     async fn engine_web_drop_send_and_receive_emit_events_and_stop_cleanly() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpStream;

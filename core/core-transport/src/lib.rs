@@ -140,6 +140,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn indexed_lan_push_pauses_before_approval_and_resumes_without_reoffering() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let src = tempdir().unwrap();
+        let dst = tempdir().unwrap();
+        let path = src.path().join("paused.bin");
+        let payload = vec![0x57; 4 * 1024 * 1024];
+        fs::write(&path, &payload).unwrap();
+        let source = ChunkSource::from_paths_async(vec![path], Some(64 * 1024))
+            .await
+            .unwrap();
+        let (sender, mut tx) = VeloceEndpoint::bind(loopback_opts("Sender")).await.unwrap();
+        let (receiver, mut rx) = VeloceEndpoint::bind(loopback_opts("Receiver"))
+            .await
+            .unwrap();
+        let hosted = sender.host_session(source, vec![], vec![]).unwrap();
+        let id = hosted.transfer_id.clone();
+        sender
+            .start_lan_push(hosted, receiver.node_id(), vec![receiver.listen_addr()])
+            .unwrap();
+        assert_eq!(
+            sender.set_stream_paused(&id, true),
+            Some(TransferDirection::Send)
+        );
+        let offer = timeout(Duration::from_secs(5), rx.incoming_offers.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(offer.transfer_id, id);
+        offer
+            .responder
+            .send(IncomingOfferDecision::Accept {
+                output_dir: dst.path().to_owned(),
+            })
+            .unwrap();
+        assert!(timeout(Duration::from_millis(250), tx.progress_rx.recv())
+            .await
+            .is_err());
+        assert!(!dst.path().join("paused.bin").exists());
+        assert_eq!(
+            sender.set_stream_paused(&id, false),
+            Some(TransferDirection::Send)
+        );
+        // Pause again after data starts, allowing already queued chunks to drain.
+        let first = timeout(Duration::from_secs(5), tx.progress_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first.bytes_transferred < first.total_bytes);
+        assert_eq!(
+            sender.set_stream_paused(&id, true),
+            Some(TransferDirection::Send)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        while tx.progress_rx.try_recv().is_ok() {}
+        assert!(timeout(Duration::from_millis(100), tx.progress_rx.recv())
+            .await
+            .is_err());
+        assert!(tx.outcomes_rx.try_recv().is_err());
+        assert_eq!(
+            sender.set_stream_paused(&id, false),
+            Some(TransferDirection::Send)
+        );
+        let outcome = timeout(Duration::from_secs(10), tx.outcomes_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(outcome, EndpointSessionOutcome::Completed { transfer_id, .. } if transfer_id == id)
+        );
+        assert_eq!(fs::read(dst.path().join("paused.bin")).unwrap(), payload);
+        assert_eq!(sender.set_stream_paused(&id, true), None);
+        sender.shutdown();
+        receiver.shutdown();
+    }
+
+    #[tokio::test]
     async fn quic_lan_push_approval_and_rejection_flows() {
         let src_dir = tempdir().unwrap();
         let dst_dir = tempdir().unwrap();

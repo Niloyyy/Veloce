@@ -1,10 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use core_protocol::ConnectionType;
@@ -23,7 +22,6 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_CHUNK_SIZE: usize = 256 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 16;
 const MAX_TEXT_CLIP_BYTES: usize = 256 * 1024;
-const TEXT_CLIP_FILENAME: &str = "veloce-clip-message.txt";
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(120);
 
 /// Mode of an active Browser Web Drop session.
@@ -124,13 +122,98 @@ struct SharedDrop {
     pin: Option<String>,
     state: DropState,
     events_tx: mpsc::UnboundedSender<WebDropEvent>,
-    next_transfer_seq: AtomicU64,
+    active: Mutex<HashMap<String, CancellationToken>>,
+}
+
+fn random_id() -> String {
+    hex::encode(rand::random::<[u8; 16]>())
+}
+
+// One request per HTTP connection. Dropping a running request (including
+// server stop) must always end its progress card and release its handle.
+struct WebTransfer<'a> {
+    ctx: &'a SharedDrop,
+    id: String,
+    direction: TransferDirection,
+    cancel: CancellationToken,
+}
+
+impl<'a> WebTransfer<'a> {
+    fn new(ctx: &'a SharedDrop, direction: TransferDirection) -> Self {
+        let kind = match direction {
+            TransferDirection::Send => "send",
+            TransferDirection::Receive => "recv",
+        };
+        let id = format!("web-{kind}-{}", random_id());
+        let cancel = CancellationToken::new();
+        ctx.active
+            .lock()
+            .expect("web transfers")
+            .insert(id.clone(), cancel.clone());
+        Self {
+            ctx,
+            id,
+            direction,
+            cancel,
+        }
+    }
+
+    // Cancellation and final publication compete for the same registration.
+    // Once publishing begins we can no longer promise to discard the file.
+    fn finish(&self) -> Result<()> {
+        let mut active = self.ctx.active.lock().expect("web transfers");
+        if self.cancel.is_cancelled() {
+            return Err(TransportError::Cancelled("cancelled by user".into()));
+        }
+        active.remove(&self.id);
+        Ok(())
+    }
+
+    async fn run(&self, operation: impl std::future::Future<Output = Result<()>>) -> Result<()> {
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => Ok(()),
+            result = operation => {
+                // HEAD and validation responses never start a transfer.
+                if self.ctx.active.lock().expect("web transfers").remove(&self.id).is_some() {
+                    if let Err(error) = &result {
+                        let _ = self.ctx.events_tx.send(WebDropEvent::Failed {
+                            transfer_id: self.id.clone(),
+                            direction: self.direction,
+                            error: error.to_string(),
+                        });
+                    }
+                }
+                result
+            },
+        }
+    }
+}
+
+impl Drop for WebTransfer<'_> {
+    fn drop(&mut self) {
+        if self
+            .ctx
+            .active
+            .lock()
+            .expect("web transfers")
+            .remove(&self.id)
+            .is_some()
+        {
+            let _ = self.ctx.events_tx.send(WebDropEvent::Failed {
+                transfer_id: self.id.clone(),
+                direction: self.direction,
+                error: "Web transfer cancelled".into(),
+            });
+        }
+    }
 }
 
 /// Ephemeral, token-gated local HTTP server enabling zero-install browser downloads and uploads
 /// across LAN / Wi-Fi / Hotspot devices.
 pub struct WebDropServer {
     info: WebDropInfo,
+    shared: Arc<SharedDrop>,
     cancel: CancellationToken,
 }
 
@@ -143,6 +226,18 @@ impl Drop for WebDropServer {
 impl WebDropServer {
     pub fn info(&self) -> &WebDropInfo {
         &self.info
+    }
+
+    pub fn cancel_transfer(&self, id: &str) -> bool {
+        let active = self.shared.active.lock().expect("web transfers");
+        let Some(token) = active.get(id) else {
+            return false;
+        };
+        if token.is_cancelled() {
+            return false;
+        }
+        token.cancel();
+        true
     }
 
     pub fn stop(&self) {
@@ -272,10 +367,11 @@ impl WebDropServer {
             pin: clean_pin.clone(),
             state,
             events_tx,
-            next_transfer_seq: AtomicU64::new(1),
+            active: Mutex::new(HashMap::new()),
         });
         let cancel = CancellationToken::new();
         let loop_cancel = cancel.clone();
+        let server_state = Arc::clone(&shared);
         let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
 
         tokio::spawn(async move {
@@ -317,7 +413,11 @@ impl WebDropServer {
             files,
         };
 
-        Ok(Self { info, cancel })
+        Ok(Self {
+            info,
+            cancel,
+            shared: server_state,
+        })
     }
 }
 
@@ -608,14 +708,17 @@ async fn handle_connection(stream: TcpStream, ctx: Arc<SharedDrop>) -> Result<()
                     .await?;
                     return Ok(());
                 };
-                serve_file_download(
-                    reader.get_mut(),
-                    &req,
-                    file,
-                    &ctx,
-                    req.method == "HEAD",
-                )
-                .await?;
+                let transfer = WebTransfer::new(&ctx, TransferDirection::Send);
+                transfer
+                    .run(serve_file_download(
+                        reader.get_mut(),
+                        &req,
+                        file,
+                        &ctx,
+                        req.method == "HEAD",
+                        &transfer,
+                    ))
+                    .await?;
             }
             ("GET" | "HEAD", "download-all.zip") => {
                 if files.is_empty() {
@@ -628,7 +731,16 @@ async fn handle_connection(stream: TcpStream, ctx: Arc<SharedDrop>) -> Result<()
                     )
                     .await?;
                 } else {
-                    serve_zip_download(reader.get_mut(), files, &ctx, req.method == "HEAD").await?;
+                    let transfer = WebTransfer::new(&ctx, TransferDirection::Send);
+                    transfer
+                        .run(serve_zip_download(
+                            reader.get_mut(),
+                            files,
+                            &ctx,
+                            req.method == "HEAD",
+                            &transfer,
+                        ))
+                        .await?;
                 }
             }
             _ => {
@@ -648,7 +760,16 @@ async fn handle_connection(stream: TcpStream, ctx: Arc<SharedDrop>) -> Result<()
                 write_html_response(reader.get_mut(), "200 OK", &html, None).await?;
             }
             ("POST", "upload") => {
-                handle_file_upload(&mut reader, &req, output_dir, &ctx).await?;
+                let transfer = WebTransfer::new(&ctx, TransferDirection::Receive);
+                transfer
+                    .run(handle_file_upload(
+                        &mut reader,
+                        &req,
+                        output_dir,
+                        &ctx,
+                        &transfer,
+                    ))
+                    .await?;
             }
             ("POST", "text") => {
                 handle_text_upload(&mut reader, &req, output_dir, &ctx).await?;
@@ -717,6 +838,7 @@ async fn serve_file_download(
     file: &ServedFile,
     ctx: &SharedDrop,
     head_only: bool,
+    transfer: &WebTransfer<'_>,
 ) -> Result<()> {
     let total_size = file.size;
     let range = req.header("range").and_then(|h| parse_byte_range(h, total_size));
@@ -767,10 +889,7 @@ async fn serve_file_download(
         return Ok(());
     }
 
-    let transfer_id = format!(
-        "web-send-{}",
-        ctx.next_transfer_seq.fetch_add(1, Ordering::Relaxed)
-    );
+    let transfer_id = transfer.id.clone();
     let total_chunks = send_len.div_ceil(IO_CHUNK_SIZE as u64).max(1) as u32;
     let started = Instant::now();
     let mut last_emit = Instant::now() - PROGRESS_INTERVAL;
@@ -802,6 +921,7 @@ async fn serve_file_download(
         .map_err(|e| TransportError::Connection(e.to_string()))??;
 
         if let Err(err) = stream.write_all(&chunk).await {
+            transfer.finish()?;
             let _ = ctx.events_tx.send(WebDropEvent::Failed {
                 transfer_id,
                 direction: TransferDirection::Send,
@@ -836,6 +956,7 @@ async fn serve_file_download(
 
     let elapsed = started.elapsed();
     let speed = sent as f64 / elapsed.as_secs_f64().max(0.001);
+    transfer.finish()?;
     let _ = ctx.events_tx.send(WebDropEvent::Completed {
         transfer_id: transfer_id.clone(),
         direction: TransferDirection::Send,
@@ -1046,6 +1167,7 @@ async fn serve_zip_download(
     files: &[ServedFile],
     ctx: &SharedDrop,
     head_only: bool,
+    transfer: &WebTransfer<'_>,
 ) -> Result<()> {
     let archive_name = zip_archive_filename(files);
     let ascii_fallback = ascii_filename(&archive_name);
@@ -1065,10 +1187,7 @@ async fn serve_zip_download(
         return Ok(());
     }
 
-    let transfer_id = format!(
-        "web-send-{}",
-        ctx.next_transfer_seq.fetch_add(1, Ordering::Relaxed)
-    );
+    let transfer_id = transfer.id.clone();
     let total_payload: u64 = files.iter().map(|f| f.size).sum();
     let total_chunks = total_payload.div_ceil(IO_CHUNK_SIZE as u64).max(1) as u32;
     let started = Instant::now();
@@ -1110,6 +1229,7 @@ async fn serve_zip_download(
             lfh.extend_from_slice(&0u64.to_le_bytes());
         }
         if let Err(err) = writer.write_zip(&lfh).await {
+            transfer.finish()?;
             let _ = ctx.events_tx.send(WebDropEvent::Failed {
                 transfer_id,
                 direction: TransferDirection::Send,
@@ -1146,6 +1266,7 @@ async fn serve_zip_download(
 
                 crc_state = crc32_update(crc_state, &chunk);
                 if let Err(err) = writer.write_zip(&chunk).await {
+                    transfer.finish()?;
                     let _ = ctx.events_tx.send(WebDropEvent::Failed {
                         transfer_id,
                         direction: TransferDirection::Send,
@@ -1195,6 +1316,7 @@ async fn serve_zip_download(
             dd.extend_from_slice(&(file.size as u32).to_le_bytes());
         }
         if let Err(err) = writer.write_zip(&dd).await {
+            transfer.finish()?;
             let _ = ctx.events_tx.send(WebDropEvent::Failed {
                 transfer_id,
                 direction: TransferDirection::Send,
@@ -1314,6 +1436,7 @@ async fn serve_zip_download(
 
     let elapsed = started.elapsed();
     let speed = sent_payload as f64 / elapsed.as_secs_f64().max(0.001);
+    transfer.finish()?;
     let _ = ctx.events_tx.send(WebDropEvent::Completed {
         transfer_id: transfer_id.clone(),
         direction: TransferDirection::Send,
@@ -1336,6 +1459,7 @@ async fn handle_file_upload(
     req: &ParsedRequest,
     output_dir: &Path,
     ctx: &SharedDrop,
+    transfer: &WebTransfer<'_>,
 ) -> Result<()> {
     let Some(content_len) = req
         .header("content-length")
@@ -1358,10 +1482,7 @@ async fn handle_file_upload(
         .or_else(|| req.query_param("name"))
         .unwrap_or_else(|| "uploaded-file".to_string());
     let filename = sanitize_filename(&raw_name);
-    let transfer_id = format!(
-        "web-recv-{}",
-        ctx.next_transfer_seq.fetch_add(1, Ordering::Relaxed)
-    );
+    let transfer_id = transfer.id.clone();
     let total_chunks = content_len.div_ceil(IO_CHUNK_SIZE as u64).max(1) as u32;
     let started = Instant::now();
     let mut last_emit = Instant::now() - PROGRESS_INTERVAL;
@@ -1434,6 +1555,7 @@ async fn handle_file_upload(
 
     if let Some(err_msg) = read_err {
         drop(temp);
+        transfer.finish()?;
         let _ = ctx.events_tx.send(WebDropEvent::Failed {
             transfer_id,
             direction: TransferDirection::Receive,
@@ -1452,6 +1574,7 @@ async fn handle_file_upload(
     if let Err(err) = writer_res {
         drop(temp);
         let msg = format!("Failed writing uploaded file: {err}");
+        transfer.finish()?;
         let _ = ctx.events_tx.send(WebDropEvent::Failed {
             transfer_id,
             direction: TransferDirection::Receive,
@@ -1468,37 +1591,42 @@ async fn handle_file_upload(
         return Ok(());
     }
 
+    transfer.finish()?;
     let out_dir_publish = output_dir.to_path_buf();
     let publish_name = filename.clone();
+    // The commit and its terminal event must stay together even if the
+    // HTTP connection is stopped while the blocking rename is running.
+    let events = ctx.events_tx.clone();
     let published = tokio::task::spawn_blocking(move || {
-        let (_, temp_path) = temp.keep().map_err(|e| e.error)?;
-        match publish_noclobber(&temp_path, &out_dir_publish, &publish_name) {
-            Ok(dest) => Ok(dest),
-            Err(err) => {
-                let _ = fs::remove_file(&temp_path);
-                Err(err)
-            }
-        }
+        let published = publish_noclobber(temp.path(), &out_dir_publish, &publish_name);
+        let elapsed = started.elapsed();
+        let speed = received as f64 / elapsed.as_secs_f64().max(0.001);
+        let event = match &published {
+            Ok(path) => WebDropEvent::Completed {
+                transfer_id: transfer_id.clone(),
+                direction: TransferDirection::Receive,
+                summary: TransferSummary {
+                    transfer_id,
+                    total_bytes: received,
+                    total_chunks,
+                    elapsed_ms: elapsed.as_millis() as u64,
+                    data_elapsed_ms: elapsed.as_millis() as u64,
+                    average_speed_bytes_per_sec: speed,
+                    steady_state_speed_bytes_per_sec: speed,
+                    finalized_paths: vec![path.clone()],
+                },
+            },
+            Err(err) => WebDropEvent::Failed {
+                transfer_id,
+                direction: TransferDirection::Receive,
+                error: err.to_string(),
+            },
+        };
+        let _ = events.send(event);
+        published
     })
     .await
     .map_err(|e| TransportError::Connection(e.to_string()))??;
-
-    let elapsed = started.elapsed();
-    let speed = received as f64 / elapsed.as_secs_f64().max(0.001);
-    let _ = ctx.events_tx.send(WebDropEvent::Completed {
-        transfer_id: transfer_id.clone(),
-        direction: TransferDirection::Receive,
-        summary: TransferSummary {
-            transfer_id,
-            total_bytes: received,
-            total_chunks,
-            elapsed_ms: elapsed.as_millis() as u64,
-            data_elapsed_ms: elapsed.as_millis() as u64,
-            average_speed_bytes_per_sec: speed,
-            steady_state_speed_bytes_per_sec: speed,
-            finalized_paths: vec![published.clone()],
-        },
-    });
 
     let saved_leaf = published
         .file_name()
@@ -1565,12 +1693,14 @@ async fn handle_text_upload(
         return Ok(());
     }
 
-    let seq = ctx.next_transfer_seq.fetch_add(1, Ordering::Relaxed);
-    let transfer_id = format!("web-text-{seq}");
-    let clip_dir = output_dir.join(format!(".veloce-web-clip-{seq}"));
-    tokio::fs::create_dir_all(&clip_dir).await?;
-    let clip_path = clip_dir.join(TEXT_CLIP_FILENAME);
-    tokio::fs::write(&clip_path, text.as_bytes()).await?;
+    let id = random_id();
+    let transfer_id = format!("web-text-{id}");
+    let clip_path = output_dir.join(format!("veloce-clip-{id}.txt"));
+    let mut clip = tokio::fs::File::create_new(&clip_path).await?;
+    clip.write_all(format!("Veloce-Clip/1 {id}\n{text}").as_bytes())
+        .await?;
+    clip.flush().await?;
+    drop(clip);
 
     let bytes = text.len() as u64;
     let _ = ctx.events_tx.send(WebDropEvent::Completed {
@@ -2102,6 +2232,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_browser_download_interrupts_both_file_and_zip_responses() {
+        use tokio::time::timeout;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("large.bin");
+        let size = 32 * 1024 * 1024;
+        File::create(&path).unwrap().set_len(size).unwrap();
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let server = WebDropServer::start_send(
+            "Sender".into(),
+            vec![WebDropSendItem {
+                name: "large.bin".into(),
+                source: WebDropSource::Path(path),
+            }],
+            None,
+            None,
+            &[],
+            tx,
+        )
+        .await
+        .unwrap();
+        let token = server.info().url.rsplit('/').next().unwrap();
+        for route in ["download/0", "download-all.zip"] {
+            let mut socket = TcpStream::connect(("127.0.0.1", server.info().port))
+                .await
+                .unwrap();
+            let request = format!("GET /{token}/{route} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let evt = timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let WebDropEvent::Progress(progress) = evt else {
+                panic!("{evt:?}")
+            };
+            assert!(server.cancel_transfer(&progress.transfer_id));
+            let evt = timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(evt, WebDropEvent::Failed { transfer_id, error, .. }
+                if transfer_id == progress.transfer_id && error.contains("cancel"))
+            );
+            let mut response = Vec::new();
+            let _ = timeout(Duration::from_secs(5), socket.read_to_end(&mut response))
+                .await
+                .unwrap();
+            assert!((response.len() as u64) < size);
+        }
+    }
+
+    #[tokio::test]
     async fn web_drop_send_supports_range_pin_and_descriptor_streaming() {
         let dir = tempdir().unwrap();
         let file_path = dir.path().join("sample.bin");
@@ -2222,7 +2405,7 @@ mod tests {
         assert_eq!(fs::read(out_dir.path().join("evil.txt")).unwrap(), body1);
         assert_eq!(fs::read(out_dir.path().join("evil (1).txt")).unwrap(), body2);
 
-        // 3. Text upload creates `veloce-clip-message.txt` and emits Completed event.
+        // 3. Text upload creates a marked Quick Text file and emits Completed event.
         let note = b"https://veloce.dev/web-drop";
         let mut req3 = format!(
             "POST /{token}/text HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
@@ -2237,8 +2420,15 @@ mod tests {
         while let Ok(evt) = rx.try_recv() {
             if let WebDropEvent::Completed { summary, .. } = evt {
                 if let Some(p) = summary.finalized_paths.first() {
-                    if p.file_name().and_then(|s| s.to_str()) == Some(TEXT_CLIP_FILENAME) {
-                        assert_eq!(fs::read(p).unwrap(), note);
+                    if let Some(id) = summary.transfer_id.strip_prefix("web-text-") {
+                        assert_eq!(
+                            p.file_name().unwrap().to_str().unwrap(),
+                            format!("veloce-clip-{id}.txt")
+                        );
+                        assert_eq!(
+                            fs::read_to_string(p).unwrap(),
+                            format!("Veloce-Clip/1 {id}\nhttps://veloce.dev/web-drop")
+                        );
                         clip_received = true;
                     }
                 }
