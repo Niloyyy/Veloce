@@ -152,6 +152,7 @@ mod tests {
         let source = ChunkSource::from_paths_async(vec![path], Some(64 * 1024))
             .await
             .unwrap();
+        let source_weak = std::sync::Arc::downgrade(&source);
         let (sender, mut tx) = VeloceEndpoint::bind(loopback_opts("Sender")).await.unwrap();
         let (receiver, mut rx) = VeloceEndpoint::bind(loopback_opts("Receiver"))
             .await
@@ -213,6 +214,18 @@ mod tests {
         );
         assert_eq!(fs::read(dst.path().join("paused.bin")).unwrap(), payload);
         assert_eq!(sender.set_stream_paused(&id, true), None);
+        // Ensure `start_lan_push` did not leak `ChunkSource` or leave a pullable session behind.
+        for _ in 0..25 {
+            if source_weak.upgrade().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            source_weak.upgrade().is_none(),
+            "ChunkSource remained retained after LAN push completed"
+        );
+        assert!(!sender.cancel_transfer(&id));
         sender.shutdown();
         receiver.shutdown();
     }

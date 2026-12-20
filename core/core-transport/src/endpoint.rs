@@ -1050,9 +1050,25 @@ impl VeloceEndpoint {
         target: NodeId,
         addresses: Vec<SocketAddr>,
     ) -> Result<()> {
+        // LAN pushes are never pulled via ticket; detach from `hosted_sessions` immediately
+        // so `Arc<ChunkSource>` (open FDs / mmaps) is dropped as soon as the push completes
+        // and unused pull tokens never remain registered.
+        self.hosted_sessions
+            .write()
+            .expect("hosted_sessions lock poisoned")
+            .remove(&hosted.session_token);
         let id = hosted.transfer_id;
         let direction = TransferDirection::Send;
-        let pause = self.register_stream(&id, direction)?;
+        let pause = match self.register_stream(&id, direction) {
+            Ok(pause) => pause,
+            Err(err) => {
+                self.active_cancellations
+                    .lock()
+                    .expect("cancellations lock poisoned")
+                    .remove(&id);
+                return Err(err);
+            }
+        };
         let endpoint = Arc::clone(self);
         tokio::spawn(async move {
             let _ = endpoint.conn_changed_tx.send(TransferConnectionChanged {

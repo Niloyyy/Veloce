@@ -1598,7 +1598,10 @@ async fn handle_file_upload(
     // HTTP connection is stopped while the blocking rename is running.
     let events = ctx.events_tx.clone();
     let published = tokio::task::spawn_blocking(move || {
-        let published = publish_noclobber(temp.path(), &out_dir_publish, &publish_name);
+        // Close the open NamedTempFile handle before renaming so Windows never fails with
+        // ERROR_SHARING_VIOLATION, while TempPath still auto-cleans on error or panic.
+        let temp_path = temp.into_temp_path();
+        let published = publish_noclobber(&temp_path, &out_dir_publish, &publish_name);
         let elapsed = started.elapsed();
         let speed = received as f64 / elapsed.as_secs_f64().max(0.001);
         let event = match &published {
@@ -1680,7 +1683,18 @@ async fn handle_text_upload(
     }
     let mut body = vec![0u8; content_len];
     reader.read_exact(&mut body).await?;
-    let text = String::from_utf8_lossy(&body).trim().to_string();
+    let Ok(raw_text) = std::str::from_utf8(&body) else {
+        write_simple_response(
+            reader.get_mut(),
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            b"Text must be valid UTF-8",
+            None,
+        )
+        .await?;
+        return Ok(());
+    };
+    let text = raw_text.trim();
     if text.is_empty() {
         write_simple_response(
             reader.get_mut(),
@@ -2435,6 +2449,22 @@ mod tests {
             }
         }
         assert!(clip_received);
+
+        // 4. Invalid UTF-8 posted to /text must be rejected with 400 (no size-expanding lossy save).
+        let bad_utf8: &[u8] = &[0xFF, 0xFE, 0xFD];
+        let mut req4 = format!(
+            "POST /{token}/text HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            bad_utf8.len()
+        )
+        .into_bytes();
+        req4.extend_from_slice(bad_utf8);
+        let (h4, _) = http_exchange(port, &req4).await;
+        assert!(h4.starts_with("HTTP/1.1 400"), "{h4}");
+        // Ensure no stray `.veloce-web-*.part` staging files remain after uploads.
+        for entry in fs::read_dir(out_dir.path()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.starts_with(".veloce-web-"), "stray temp file: {name}");
+        }
         server.stop();
     }
 
