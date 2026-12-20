@@ -699,10 +699,6 @@ async fn run(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
                                     speed_bytes_per_sec,
                                     eta_seconds,
                                 );
-                                if chunks_verified == total_chunks && once {
-                                    println!("\nTransfer served completely.");
-                                    break;
-                                }
                             }
                             Ok(EngineEvent::TransferCompleted { elapsed_ms, average_speed_bytes_per_sec, .. }) => {
                                 println!(

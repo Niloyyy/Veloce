@@ -2,6 +2,26 @@
 
 All notable changes to Veloce are documented in this file.
 
+## [0.1.6] - 2026-12-21
+
+### Added
+- **Browser Web Drop (Zero-Install Local Wi-Fi File & Text Transfer):**
+  - Ephemeral zero-dependency HTTP/1.1 server (`web_drop.rs`) available across Rust core, Desktop UI, Mobile (Android & iOS), and CLI (`veloce web send` / `veloce web receive`).
+  - **Send Mode:** Token-gated URL & QR code, optional PIN protection (cookie/header auth + `350 ms` brute-force throttle), single-file downloads with HTTP `Range` / `206 Partial Content`, streaming chunked **ZIP64 STORE** `download-all.zip` (pure-Rust CRC32, zero temp archive), zero-copy Android detached-FD serving, and optional shared text note.
+  - **Receive Mode:** Streaming browser uploads published with cross-FS `O_CREAT | O_EXCL` + atomic rename and Quick Text (`/text`) intake.
+- **macOS Desktop Installer (`arm64` `.dmg` & `.zip`):**
+  - Added `mac:` / `dmg:` packaging in `ui/electron-builder.yml` (with macOS Sequoia `NSLocalNetworkUsageDescription`, `_veloce._udp` Bonjour service, and Finder *Open With* document associations), `package:mac` in `ui/package.json`, and `macos-arm64` builds in `.github/workflows/release.yml`.
+- **Multi-Arch GHCR Container for `veloce-relay`:**
+  - Automated `linux/amd64` and `linux/arm64` builds pushed to `ghcr.io/niloyyy/veloce-relay` on tag releases, enabling one-command Docker deployment on x86_64 and ARM64 Oracle Cloud Always Free VMs.
+- **Redesigned Documentation & Architecture Diagrams:**
+  - Updated `README.md` with Retina architecture & transport demux diagrams (`assets/diagrams/`), platform feature matrix, verified `TransferProfile` tables, and updated `SECURITY.md` threat model.
+
+### Fixed
+- Hardened transfer lifecycle, Quick Text envelope validation (`Veloce-Clip/1 <32-hex>`), and restart-safe recovery across core, Desktop, and Mobile, and committed `Cargo.lock` for deterministic `--locked` builds.
+- Closed temporary files prior to atomic rename (fixing Windows rename errors), detached LAN push sessions cleanly, and enforced strict UTF-8 validation on Web Drop text uploads.
+- Preserved the standard macOS Electron `appMenu` / `editMenu` / `windowMenu` so `Cmd+C`, `Cmd+V`, `Cmd+A`, and `Cmd+Q` work natively in Desktop inputs on macOS.
+- Fixed `veloce send --once` exiting on the final sender `TransferProgress` tick before receiving the peer's `TransferCompleted` acknowledgment.
+
 ## [0.1.5] - 2026-12-09
 
 ### Added

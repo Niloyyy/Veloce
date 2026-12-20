@@ -1,5 +1,6 @@
 services:
   veloce-relay:
+    image: ghcr.io/niloyyy/veloce-relay:latest
     build:
       context: ../..
       dockerfile: deploy/relay/Dockerfile

@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.1.5-0ea5e9?style=flat-square" />
+  <img alt="Version" src="https://img.shields.io/badge/version-0.1.6-0ea5e9?style=flat-square" />
   <img alt="Rust Core" src="https://img.shields.io/badge/core-Rust%20%2B%20QUIC%20BBR-f97316?style=flat-square" />
   <img alt="LAN Throughput" src="https://img.shields.io/badge/LAN-810%20MB%2Fs%20mTLS%201.3-10b981?style=flat-square" />
   <img alt="WAN Speedup" src="https://img.shields.io/badge/WAN%20(1%25%20loss)-71x%20TCP-6366f1?style=flat-square" />
@@ -59,7 +59,7 @@ Veloce combines sub-second, zero-configuration LAN transfers (**mDNS + UDP prese
 ### System Topology
 
 <p align="center">
-  <img src="assets/diagrams/veloce-architecture.png" alt="Veloce v0.1.5 System Architecture" width="100%" />
+  <img src="assets/diagrams/veloce-architecture.png" alt="Veloce v0.1.6 System Architecture" width="100%" />
 </p>
 
 ### Single-Port Demultiplexing, ALPN Priority &amp; Transfer Flows
@@ -124,7 +124,9 @@ See [SECURITY.md](SECURITY.md) for the complete threat model and `unsafe` audit.
 
 ### 1. Desktop GUI (Electron + React + `napi-rs`)
 
-Download a prebuilt Linux (`AppImage` / `.deb`) or Windows (`NSIS` / `Portable`) release from [GitHub Releases](https://github.com/Niloyyy/Veloce/releases), or build from source:
+Download a prebuilt Linux (`AppImage` / `.deb`), Windows (`NSIS` / `Portable`), or macOS Apple Silicon (`.dmg` / `.zip`) release from [GitHub Releases](https://github.com/Niloyyy/Veloce/releases), or build from source:
+
+> **macOS first-run note:** Release `.dmg`/`.zip` builds are currently unsigned (ad-hoc). If macOS Gatekeeper blocks launch, run `xattr -cr /Applications/Veloce.app` or allow it under **System Settings → Privacy & Security → Open Anyway**.
 
 ```bash
 cd ui
@@ -182,7 +184,20 @@ cargo build --release -p veloce-cli
 
 ### 4. Self-Hosting `veloce-relay`
 
-`veloce-relay` is a single stateless UDP binary requiring zero database, TLS certificates, or disk storage:
+`veloce-relay` is a single stateless UDP binary requiring zero database, TLS certificates, or disk storage. Run the prebuilt multi-arch container (`linux/amd64` & `linux/arm64`) from GHCR:
+
+```bash
+docker run -d \
+  --name veloce-relay \
+  --restart unless-stopped \
+  --read-only \
+  --cap-drop ALL \
+  --security-opt no-new-privileges:true \
+  -p 7878:7878/udp \
+  ghcr.io/niloyyy/veloce-relay:latest
+```
+
+Or build and run the standalone binary directly:
 
 ```bash
 cargo build --release -p veloce-relay
@@ -238,10 +253,9 @@ cargo test --workspace
 # Desktop Electron build, native addon smoke test, and unit tests
 npm --prefix ui run build:native
 npm --prefix ui run test:native
-npm --prefix ui run test:clips
-node --test ui/scripts/test-transfer-recovery.mjs
 npm --prefix ui run typecheck
 npm --prefix ui run build
+(cd ui && node --test scripts/test-text-clip.mjs scripts/test-transfer-recovery.mjs)
 
 # Flutter analysis & widget/controller tests
 cd mobile && flutter analyze --no-fatal-infos && flutter test

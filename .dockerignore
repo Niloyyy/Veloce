@@ -1,0 +1,10 @@
+# Keep Docker build context minimal for deploy/relay/Dockerfile
+.git
+.github
+target
+ui
+mobile
+assets
+*.md
+!Cargo.toml
+!Cargo.lock

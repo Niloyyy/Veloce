@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "core-ffi"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "core-protocol",
  "core-storage",
@@ -348,7 +348,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "core-mobile-ffi"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "core-ffi",
  "core-protocol",
@@ -361,7 +361,7 @@ dependencies = [
 
 [[package]]
 name = "core-protocol"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "blake3",
  "bytes",
@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "core-storage"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "blake3",
  "bytes",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "core-transport"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "blake3",
  "bytes",
@@ -2210,7 +2210,7 @@ dependencies = [
 
 [[package]]
 name = "veloce-bench"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "blake3",
  "core-protocol",
@@ -2225,7 +2225,7 @@ dependencies = [
 
 [[package]]
 name = "veloce-cli"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "core-ffi",
  "core-protocol",
@@ -2235,7 +2235,7 @@ dependencies = [
 
 [[package]]
 name = "veloce-relay"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "core-protocol",
  "tokio",

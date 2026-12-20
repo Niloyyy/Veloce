@@ -69,3 +69,30 @@ nsis:
 
 portable:
   artifactName: veloce-${version}-win-${arch}-portable.${ext}
+
+mac:
+  icon: build/icon.png
+  category: public.app-category.utilities
+  artifactName: veloce-${version}-mac-${arch}.${ext}
+  extendInfo:
+    NSLocalNetworkUsageDescription: Veloce uses the local network to discover nearby devices and transfer files directly over Wi-Fi.
+    NSBonjourServices:
+      - _veloce._udp
+    CFBundleDocumentTypes:
+      - CFBundleTypeName: Files and Folders
+        CFBundleTypeRole: Viewer
+        LSHandlerRank: Alternate
+        LSItemContentTypes:
+          - public.item
+          - public.folder
+  target:
+    - target: dmg
+      arch:
+        - arm64
+    - target: zip
+      arch:
+        - arm64
+
+dmg:
+  title: Veloce ${version}
+  artifactName: veloce-${version}-mac-${arch}.${ext}

@@ -34,7 +34,22 @@ sudo iptables -I INPUT 6 -m state --state NEW -p udp --dport 7878 -j ACCEPT
 sudo netfilter-persistent save
 ```
 
-### 2. Run `veloce-relay` via systemd (No Docker Needed)
+### 2. Run `veloce-relay` via Docker (GHCR — `amd64` & `arm64`) or systemd
+
+**Option A — Prebuilt multi-arch Docker image (works natively on `x86_64` and ARM64 `A1.Flex`):**
+```bash
+docker run -d \
+  --name veloce-relay \
+  --restart unless-stopped \
+  --read-only \
+  --cap-drop ALL \
+  --security-opt no-new-privileges:true \
+  -p 7878:7878/udp \
+  ghcr.io/niloyyy/veloce-relay:latest
+```
+*(Or with Compose: `docker compose -f deploy/relay/docker-compose.yml up -d`.)*
+
+**Option B — Standalone binary via `systemd` (no Docker needed):**
 Download the prebuilt release binary from GitHub Releases (or build with Cargo):
 ```bash
 curl -fsSL https://github.com/Niloyyy/Veloce/releases/latest/download/veloce-relay-linux-x64.tar.gz \
@@ -46,7 +61,6 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now veloce-relay
 sudo systemctl status veloce-relay
 ```
-*(Or with Docker: `docker compose -f deploy/relay/docker-compose.yml up -d`.)*
 
 ### 3. Use Your Free Relay
 - Enter `<your-vm-public-ip>:7878` (or `relay.yourdomain.com:7878`) in **Settings -> Relay Server** on Desktop or Mobile.
