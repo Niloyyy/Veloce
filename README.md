@@ -58,62 +58,15 @@ Veloce combines sub-second, zero-configuration LAN transfers (**mDNS + UDP prese
 
 ### System Topology
 
-```mermaid
-flowchart TB
-    subgraph Clients["Client Applications"]
-        UI["Desktop UI (/ui)<br/>Electron · React · Tray"]
-        MOB["Mobile App (/mobile)<br/>Flutter · Android / iOS"]
-        CLI["CLI (/cli)<br/>veloce · Unicode QR"]
-        WEB["Any Web Browser<br/>Zero-Install Wi-Fi Drop"]
-    end
+<p align="center">
+  <img src="assets/diagrams/veloce-architecture.png" alt="Veloce v0.1.5 System Architecture" width="100%" />
+</p>
 
-    ENG["VeloceEngine (core-ffi / core-mobile-ffi)<br/>Sessions · Incoming Offers · Auto-Resume · Events"]
+### Single-Port Demultiplexing, ALPN Priority &amp; Transfer Flows
 
-    subgraph Core["Pure-Rust Core Workspace"]
-        PROTO["core-protocol<br/>Postcard · 0x81 zero-copy · FSM · veloce1 tickets"]
-        STORE["core-storage<br/>BLAKE3 Merkle · mmap/FD I/O · Resume states"]
-        TRANS["core-transport<br/>Quinn QUIC (BBR) · Ed25519 mTLS 1.3 · NAT"]
-    end
-
-    subgraph Mux["Transport Multiplexers & Local Server"]
-        TCP["LanTcpLane (Same Port)<br/>mTLS 1.3 TCP · TSO/GRO · 256 KiB"]
-        MAGIC["MagicUdpSocket ([::]:0)<br/>RFC 9000 Bit-6 Demux · GSO/GRO"]
-        WD["WebDropServer<br/>HTTP/1.1 · Token/PIN · Range · ZIP64"]
-    end
-
-    subgraph Paths["Network Paths"]
-        LAN["LAN Direct (810 MB/s)<br/>mDNS + Beacon · TCP / Stream v2"]
-        P2P["Direct P2P UDP (71x TCP)<br/>STUN · UPnP/NAT-PMP · Hole-Punch"]
-        RELAY["veloce-relay (Blind E2EE)<br/>Stateless Rate-Limited UDP"]
-    end
-
-    UI -->|"napi-rs"| ENG
-    MOB -->|"FRB v2 + JNI FDs"| ENG
-    CLI -->|"direct Rust"| ENG
-    ENG --> PROTO --> STORE --> TRANS
-    TRANS --> TCP
-    TRANS --> MAGIC
-    TRANS --> WD
-    WEB <-->|"HTTP/1.1 QR"| WD
-    TCP <--> LAN
-    MAGIC <--> LAN
-    MAGIC <--> P2P
-    MAGIC <--> RELAY
-```
-
-### Single-Port Demultiplexing & ALPN Negotiation
-
-```mermaid
-flowchart LR
-    UDP["MagicUdpSocket ([::]:0)<br/>Single Dual-Stack UDP Port"] --> CHECK{"Demultiplex<br/>Byte 0 & Magic"}
-    CHECK -->|"0x0101 + magic cookie"| STUN["RFC 5389 STUN"] --> NAT["NatCoordinator<br/>Public IP & UPnP/PMP"]
-    CHECK -->|"0x1BVLC (bit 6 = 0)"| SIG["Signaling & Relay"] --> RLY["PeerLookup · Punch · Forward"]
-    CHECK -->|"QUIC (bit 6 = 1)"| QUIC["Quinn QUIC (BBR)<br/>Ed25519 mTLS 1.3"]
-    SIG -.->|"unwrap → 198.18.x.y:4433"| QUIC
-    QUIC --> S2["#1 veloce-stream/2 (JNI FD + BLAKE3 resume)"]
-    QUIC --> S1["#2 veloce-stream/1 (Legacy LAN stream)"]
-    QUIC --> V1["#3 veloce/1 + veloce-lan/1 (Same-port TCP)"]
-```
+<p align="center">
+  <img src="assets/diagrams/veloce-transport-demux.png" alt="Veloce Single-Port Demux, ALPN Priority, and Live Path Upgrade" width="100%" />
+</p>
 
 ### Workspace Layout
 
