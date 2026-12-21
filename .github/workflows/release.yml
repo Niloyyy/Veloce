@@ -205,11 +205,23 @@ jobs:
     needs: [build-rust-binaries, build-desktop-installers, build-android-apk]
     runs-on: ubuntu-latest
     steps:
-      - name: Download all release artifacts
+      - name: Download Rust CLI & Relay artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: rust-binaries-*
           path: release-assets
           merge-multiple: true
+      - name: Download Desktop installer artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-installers-*
+          path: release-assets
+          merge-multiple: true
+      - name: Download Android APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: android-release-apk
+          path: release-assets
       - name: Generate SHA-256 Checksums
         working-directory: release-assets
         run: |
